@@ -1,0 +1,10 @@
+/target/
+/.tmp/
+/.codex
+/minibwa/
+/tools/__pycache__/
+/src/XX*
+/a.out
+/*.l2b
+/*.mbw
+/*.time
