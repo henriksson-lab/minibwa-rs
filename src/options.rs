@@ -131,7 +131,6 @@ pub fn mb_opt_preset(opt: &mut mb_opt_t, preset: &str) -> i32 {
             opt.flag |= MB_F_ADAP;
         }
         opt.min_dp_max = 30;
-        opt.flag |= MB_F_ADAP;
         opt.bw = 100;
         opt.max_gap = 100;
         opt.zdrop = 80;
@@ -221,6 +220,14 @@ mod tests {
         assert_eq!(opt.zdrop_inv, 80);
         assert_eq!(opt.best_n, 50);
         assert_eq!(opt.mb_size, 100000000);
+    }
+
+    #[test]
+    fn sr_preset_disables_adaptive_mapping() {
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        assert_eq!(mb_opt_preset(&mut opt, "sr"), 0);
+        assert_eq!(opt.flag & (MB_F_PE | MB_F_ADAP), MB_F_PE);
     }
 
     #[test]
