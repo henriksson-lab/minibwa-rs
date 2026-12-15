@@ -798,6 +798,8 @@ pub fn mb_bwt_smem_batch(km: (), bwt: &mb_bwt_t, n: i32, a: &mut [mb_smem_entry_
                 mb_bwt_set_intv(bwt, s.q[s.i as usize] as i32, &mut s.p);
                 s.i -= 1;
             }
+            mb_bwt_block_prefetch(bwt, s.p.x[0]);
+            mb_bwt_block_prefetch(bwt, s.p.x[0] + s.p.size);
             s.stage += 1;
         } else if s.stage == 3 {
             if s.i < s.x {
@@ -950,6 +952,8 @@ pub fn mb_bwt_smem_batch_ref_with_queue(
                 mb_bwt_set_intv(bwt, unsafe { smem_q_ref(s, s.i) } as i32, &mut s.p);
                 s.i -= 1;
             }
+            mb_bwt_block_prefetch(bwt, s.p.x[0]);
+            mb_bwt_block_prefetch(bwt, s.p.x[0] + s.p.size);
             s.stage += 1;
         } else if s.stage == 3 {
             if s.i < s.x {
