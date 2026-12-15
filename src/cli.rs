@@ -155,7 +155,7 @@ pub fn run_with_writers<W: Write, E: Write>(
         crate::stage_time::report();
     }
 
-    Ok(status)
+    Ok(command_ret.unwrap_or(status))
 }
 
 /// Run the minibwa-compatible command-line dispatcher using `std::env::args`.

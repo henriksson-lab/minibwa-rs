@@ -94,8 +94,8 @@ pub fn main(argv: &[String]) -> i32 {
     } else {
         return 1;
     };
-    let _ = (ret, kom_cputime(), kom_peakrss());
-    0
+    let _ = (kom_cputime(), kom_peakrss());
+    ret
 }
 
 pub fn usage_getref(to_stdout: bool) -> (i32, String) {
