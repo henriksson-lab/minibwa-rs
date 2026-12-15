@@ -16,6 +16,7 @@ pub struct ketopt_t {
     pub opt: i32,
     pub arg: Option<String>,
     pub longidx: i32,
+    pub erri: i32,
     pub i: i32,
     pub pos: i32,
     pub n_args: i32,
@@ -33,6 +34,7 @@ pub static KETOPT_INIT: ketopt_t = ketopt_t {
     opt: 0,
     arg: None,
     longidx: -1,
+    erri: -1,
     i: 1,
     pos: 0,
     n_args: 0,
@@ -98,6 +100,7 @@ pub fn ketopt(
     }
     s.arg = None;
     s.longidx = -1;
+    s.erri = -1;
     let i0 = s.i;
     if s.i >= argc {
         s.ind = s.i - s.n_args;
@@ -119,6 +122,7 @@ pub fn ketopt(
         }
         s.opt = 0;
         opt = '?' as i32;
+        s.erri = s.i;
         s.pos = -1;
         if let Some(longopts) = longopts {
             let mut j = 2usize;
@@ -159,6 +163,7 @@ pub fn ketopt(
             };
             if let Some(o_idx) = o_idx {
                 let o = &longopts[o_idx];
+                s.erri = -1;
                 s.opt = o.val;
                 opt = o.val;
                 s.longidx = o_idx as i32;
@@ -202,6 +207,7 @@ pub fn ketopt(
                 s.pos = -1;
             }
         } else {
+            s.erri = s.i;
             opt = '?' as i32;
         }
     }
@@ -215,6 +221,9 @@ pub fn ketopt(
                 ketopt_permute(argv, j, s.n_args);
                 j += 1;
             }
+        }
+        if s.erri >= 0 {
+            s.erri -= s.n_args;
         }
     }
     s.ind = s.i - s.n_args;

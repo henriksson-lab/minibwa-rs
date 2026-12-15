@@ -1435,7 +1435,7 @@ pub fn main_map(argv: &[String]) -> (i32, String) {
         } else if c == ':' as i32 {
             return (1, "[ERROR] missing option argument\n".to_string());
         } else if c == '?' as i32 {
-            let i = (o.i - 1).max(0) as usize;
+            let i = o.erri as usize;
             return (
                 1,
                 format!(
@@ -2267,6 +2267,15 @@ mod tests {
         let (ret, out) = main_map(&["map".into(), "--definitely-not\0hidden".into()]);
         assert_eq!(ret, 1);
         assert_eq!(out, "[ERROR] unknown option in \"--definitely-not\"\n");
+    }
+
+    #[test]
+    fn unknown_option_reports_the_original_argument() {
+        for option in ["-fqP", "-fPq", "--m"] {
+            let (ret, out) = main_map(&["map".into(), "ref".into(), option.into(), "reads".into()]);
+            assert_eq!(ret, 1);
+            assert_eq!(out, format!("[ERROR] unknown option in \"{option}\"\n"));
+        }
     }
 
     #[test]
