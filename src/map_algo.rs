@@ -2025,7 +2025,7 @@ pub fn mb_map_batch(
         }
         i += 1;
     }
-    if is_pe != 0 && n_seq >= 2 && (opt.flag & MB_F_NO_PAIRING) == 0 {
+    if is_pe != 0 && n_seq >= 2 && (opt.flag & (MB_F_NO_PAIRING | MB_F_NO_ALN)) == 0 {
         let mut pes = [mb_pestat_t {
             failed: 1,
             ..Default::default()

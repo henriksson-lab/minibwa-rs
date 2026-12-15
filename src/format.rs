@@ -539,7 +539,16 @@ pub fn mb_fmt_sam(
                 }
                 kom_sprintf_lite(s, "%d\t", &[kom_sprintf_arg::d(next.ts as i32 + 1)]);
             } else {
-                kom_sprintf_lite(s, "\t=\t%d\t", &[kom_sprintf_arg::d(this_pos + 1)]);
+                let primary = get_sam_pri(n_h, h).expect("mapped segment has a SAM primary");
+                append_byte(s, b'\t');
+                if this_tid as i64 == primary.tid {
+                    append_byte(s, b'=');
+                } else {
+                    append_cstr_str(s, &l2b.ctg[primary.tid as usize].name);
+                }
+                append_byte(s, b'\t');
+                append_i32(s, primary.ts as i32 + 1);
+                append_byte(s, b'\t');
             }
         } else if let Some(next) = r_next {
             append_byte(s, b'\t');

@@ -602,7 +602,10 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                 worker_for_se_batch(&mut s, i as i64, 0);
             }
         }
-        if (opt.flag & MB_F_PE) != 0 && s.n_frag < s.n_seq && (opt.flag & MB_F_NO_PAIRING) == 0 {
+        if (opt.flag & MB_F_PE) != 0
+            && s.n_frag < s.n_seq
+            && (opt.flag & (MB_F_NO_PAIRING | MB_F_NO_ALN)) == 0
+        {
             if (opt.flag & MB_F_PE_PREDEF) != 0 || s.n_pe < 20 {
                 s.pes[1].failed = 0;
                 s.pes[1].avg = opt.pe_avg as f64;
@@ -1159,7 +1162,7 @@ pub fn usage(to_stdout: bool, opt: &mb_opt_t) -> (i32, String) {
         "    -N INT           retain at most INT secondary alignments [{}]\n",
         opt.best_n
     ));
-    out.push_str("    --chain-only     perform chaining only without base alignment\n");
+    out.push_str("    --chain-only     perform chaining only without base alignment; force -fP\n");
     out.push_str(
         "    -x STR           preset (sr, lr or adap for mixed short/long reads) [adap]\n",
     );
@@ -1604,6 +1607,9 @@ pub fn main_map(argv: &[String]) -> (i32, String) {
         } else if c == ':' as i32 || c == '?' as i32 {
             return (1, String::new());
         }
+    }
+    if (mo.flag & MB_F_NO_ALN) != 0 {
+        mo.flag |= MB_F_NO_PAIRING | MB_F_PAF;
     }
     if argc - o.ind < 2 {
         let (ret, text) = usage(false, &mo);
