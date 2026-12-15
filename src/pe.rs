@@ -1574,6 +1574,11 @@ pub fn mb_pair(
         let score_se2 = dp_max_se2[0] + dp_max_se2[1];
         mb_sync_high_cov(n_hit[0], &mut hit[0]);
         mb_sync_high_cov(n_hit[1], &mut hit[1]);
+        for r in 0..2 {
+            for h in hit[r].iter_mut().take(n_hit[r] as usize) {
+                h.set_proper_pair(0);
+            }
+        }
         if paux.score >= score_se - opt.pen_unpair * opt.a {
             let i0 = paux.i[0] as usize;
             let i1 = paux.i[1] as usize;
@@ -1633,8 +1638,6 @@ pub fn mb_pair(
                 }
                 let q = hit[r][idx].clone();
                 for i in 0..n_hit[r] as usize {
-                    hit[r][i].set_sam_pri(0);
-                    hit[r][i].set_proper_pair(0);
                     if i == idx || hit[r][i].id != hit[r][i].parent {
                         continue;
                     }
@@ -1653,15 +1656,21 @@ pub fn mb_pair(
                         hit[r][i].mapq = 0;
                     }
                 }
+                for h in hit[r].iter_mut().take(n_hit[r] as usize) {
+                    h.set_sam_pri(0);
+                    h.set_proper_pair((h.id == h.parent) as u8);
+                }
                 hit[r][idx].set_sam_pri(1);
-                hit[r][idx].set_proper_pair(1);
             }
             if (opt.flag & MB_F_PRIMARY5) != 0 {
                 let primary0 = mb_set_sam_pri(n_hit[0], &mut hit[0], 1);
                 let primary1 = mb_set_sam_pri(n_hit[1], &mut hit[1], 1);
                 if [primary0, primary1] != paux.i {
-                    hit[0][i0].set_proper_pair(0);
-                    hit[1][i1].set_proper_pair(0);
+                    for r in 0..2 {
+                        for h in hit[r].iter_mut().take(n_hit[r] as usize) {
+                            h.set_proper_pair(0);
+                        }
+                    }
                 }
             }
             return;
@@ -1673,7 +1682,6 @@ pub fn mb_pair(
                     if h.mapq > mapq_pe {
                         h.mapq = mapq_pe;
                     }
-                    h.set_proper_pair(0);
                 }
             }
         }
