@@ -638,6 +638,7 @@ pub fn mb_align_pair(
         ksw_reset_extz(ez);
         ez.score = 0;
         ez.max = 0;
+        n_mm = 0;
         for j in 0..qlen as usize {
             let sc = mat[tseq[j] as usize * 5 + qseq[j] as usize] as i32;
             ez.score += sc;
@@ -648,7 +649,7 @@ pub fn mb_align_pair(
                 ez.max_t = j as i32;
             }
         }
-        if n_mm <= 2 {
+        if n_mm <= 1 {
             ez.mqe = ez.score;
             ez.mqe_t = qlen - 1;
             if ez.mqe + end_bonus >= ez.max as i32 {
@@ -668,6 +669,7 @@ pub fn mb_align_pair(
         let max_gapped_score = (qlen - 2) * opt.a - 2 * (opt.q + opt.e);
         ksw_reset_extz(ez);
         ez.score = 0;
+        n_mm = 0;
         for j in 0..qlen as usize {
             let sc = mat[tseq[j] as usize * 5 + qseq[j] as usize] as i32;
             ez.score += sc;
