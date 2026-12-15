@@ -142,7 +142,7 @@ fn cli_map_and_mem_version_match_original() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
 
-    for command in ["map", "mem"] {
+    for (command, status) in [("map", 0), ("mem", 1)] {
         let rust = Command::new(rust_bin)
             .args([command, "--version"])
             .output()
@@ -151,10 +151,10 @@ fn cli_map_and_mem_version_match_original() {
             .args([command, "--version"])
             .output()
             .unwrap();
-        assert_eq!(rust.status.code(), Some(0), "rust status for {command}");
+        assert_eq!(rust.status.code(), Some(status), "rust status for {command}");
         assert_eq!(
             original.status.code(),
-            Some(0),
+            Some(status),
             "original status for {command}"
         );
         assert_eq!(rust.stdout, original.stdout, "stdout for {command}");
@@ -208,8 +208,8 @@ fn cli_prints_translated_index_subcommand_usage() {
         let missing = Command::new(rust_bin).arg(command).output().unwrap();
         assert_eq!(
             missing.status.code(),
-            Some(0),
-            "original top-level main returns 0 for {command} usage errors"
+            Some(1),
+            "missing-args status for {command}"
         );
         assert!(
             String::from_utf8(missing.stderr)
@@ -1364,8 +1364,9 @@ fn cli_map_warns_like_original_for_unbalanced_paired_inputs() {
         "[W::mb_bseq_read_frag]\u{1b}[1;31m query files have different number of records; extra records skipped.\u{1b}[0m";
     let rust_stderr = String::from_utf8(rust.stderr).unwrap();
     let original_stderr = String::from_utf8(original.stderr).unwrap();
-    assert!(!rust.status.success());
-    assert!(!original.status.success());
+    assert!(rust.status.success());
+    assert!(original.status.success());
+    assert_eq!(rust.stdout, original.stdout);
     assert_eq!(rust_stderr.matches(warning).count(), 1);
     assert!(original_stderr.contains(warning));
 }
@@ -1753,10 +1754,10 @@ fn cli_map_read_group_diagnostics_match_original() {
         let args = ["map", "-a", "-R", &rg, "-t", "1", "-K", "1k,1k", &index, &reads];
         let rust = Command::new(rust_bin).args(args).output().unwrap();
         let original = Command::new(original_bin).args(args).output().unwrap();
-        assert_eq!(rust.status.code(), Some(0), "rust status for {rg:?}");
+        assert_eq!(rust.status.code(), Some(1), "rust status for {rg:?}");
         assert_eq!(
             original.status.code(),
-            Some(0),
+            Some(1),
             "original status for {rg:?}"
         );
         assert_eq!(rust.stdout, original.stdout, "stdout for {rg:?}");
@@ -2011,6 +2012,8 @@ fn cli_map_option_diagnostics_match_original() {
         vec!["map", "-x", "unknown"],
         vec!["map", "-k"],
         vec!["map", "--definitely-not-an-option"],
+        vec!["map", "--pe-predef"],
+        vec!["map", "--pe-predef=no"],
         vec!["map", "--kalloc=maybe"],
         vec!["map", "--pe=maybe"],
         vec!["map", "--long=maybe"],
@@ -2018,8 +2021,8 @@ fn cli_map_option_diagnostics_match_original() {
     ] {
         let rust = Command::new(rust_bin).args(&args).output().unwrap();
         let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(rust.status.code(), Some(0));
-        assert_eq!(original.status.code(), Some(0));
+        assert_eq!(rust.status.code(), Some(1));
+        assert_eq!(original.status.code(), Some(1));
         assert_eq!(rust.stdout, original.stdout);
         assert_eq!(rust.stderr, original.stderr);
     }
@@ -2227,8 +2230,7 @@ fn cli_map_single_read_option_matrix_stdout_matches_original() {
         vec!["--long=no"],
         vec!["--long=y"],
         vec!["--long=n"],
-        vec!["--pe-predef", "-a"],
-        vec!["--pe-predef=no", "-a"],
+        vec!["-I", "400,100,800,50", "-a"],
     ] {
         let mut args = vec!["map"];
         args.extend(extra);
@@ -2255,7 +2257,8 @@ fn cli_map_paired_option_matrix_stdout_matches_original() {
     let read2 = format!("{manifest_dir}/minibwa/test/chrM-read_2.fa.gz");
 
     for extra in [
-        vec!["--pe-predef"],
+        vec!["-I", "400,100,800,50"],
+        vec!["--chain-only"],
         vec!["--rescue=0"],
         vec!["-P"],
         vec!["--pe=no"],

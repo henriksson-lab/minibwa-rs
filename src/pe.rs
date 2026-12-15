@@ -2085,8 +2085,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "n_pri > 0")]
-    fn pair_lift_uses_parent_hit_id_even_when_that_leaves_no_primary_like_c_assert() {
+    fn pair_lift_keeps_the_chosen_hit_as_sam_primary() {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![crate::l2bit::l2b_ctg_t {
@@ -2197,6 +2196,10 @@ mod tests {
             [12, 12],
             ["ACGTACGTACGT", "TGCATGCATGCA"],
         );
+        assert_eq!(hit[0][0].parent, 42);
+        assert_eq!(hit[0][2].parent, 42);
+        assert_eq!(hit[0][1].sam_pri(), 1);
+        assert_eq!(hit[1][0].sam_pri(), 1);
 
         let _ = hit;
     }

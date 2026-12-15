@@ -1193,6 +1193,58 @@ mod tests {
     }
 
     #[test]
+    fn sam_unmapped_mate_uses_primary_coordinates_for_supplementary_hits() {
+        let l2b = l2b_t {
+            n_ctg: 2,
+            ctg: ["chr1", "chr2"]
+                .into_iter()
+                .map(|name| l2b_ctg_t {
+                    name: name.into(),
+                    len: 100,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let read = mb_bseq1_t {
+            l_seq: 6,
+            name: "q1".into(),
+            seq: "ACGTAA".into(),
+            ..Default::default()
+        };
+        let mut primary = mb_hit_t {
+            ts: 9,
+            te: 12,
+            qe: 3,
+            ..Default::default()
+        };
+        primary.set_sam_pri(1);
+        for (tid, rnext) in [(0, "="), (1, "chr1")] {
+            let supplementary = mb_hit_t {
+                id: 1,
+                parent: 1,
+                tid,
+                ts: 19,
+                te: 22,
+                qs: 3,
+                qe: 6,
+                ..Default::default()
+            };
+            let hits = [
+                mb_hit_buf_t::from_vec(vec![primary.clone(), supplementary]),
+                mb_hit_buf_t::default(),
+            ];
+            let mut out = kstring_t::default();
+            mb_fmt_sam(
+                (), &mut out, &l2b, &read, 2, &[2, 0], &hits, 1, &opt_with_flag(0), 0, 0,
+            );
+            let line = std::str::from_utf8(&out.s[..out.l]).unwrap();
+            let fields = line.split('\t').collect::<Vec<_>>();
+            assert_eq!(&fields[6..9], &[rnext, "10", "0"]);
+        }
+    }
+
+    #[test]
     fn sam_primary_outputs_secondary_hits_to_xa_when_under_limit() {
         let l2b = l2b_t {
             n_ctg: 1,

@@ -31,7 +31,7 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 
 ## Benchmark snapshot
 
-Original benchmark baseline: the vendored minibwa C source is git commit
+The original benchmark used minibwa C commit
 `ebc59eaff045898c6a9daed4689302547d1326cb`.
 
 This is a development benchmark used to check translation parity, not a general

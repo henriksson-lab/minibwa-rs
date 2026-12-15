@@ -10,7 +10,9 @@ use crate::mbpriv::{
     mb_cstr_prefix, mb_hash64, mb_hash_str, mb_is_sr_mode, KOM_DBG_FLAG, MB_DBG_ANCHOR,
     MB_DBG_QNAME, MB_DBG_SEED,
 };
-use crate::options::{mb_opt_adap, mb_opt_t, MB_F_METH, MB_F_NO_ALN, MB_F_NO_PAIRING, MB_F_PE, MB_F_PRIMARY5};
+use crate::options::{
+    mb_opt_adap, mb_opt_t, MB_F_METH, MB_F_NO_ALN, MB_F_NO_PAIRING, MB_F_PE, MB_F_PRIMARY5,
+};
 use crate::pe::{mb_hit_t, mb_pair, mb_pestat_t};
 use crate::seed::{
     mb_anchor_sort, mb_anchor_v, mb_anchor_with_scratch, mb_seed_intv, mb_seed_intv_batch,
