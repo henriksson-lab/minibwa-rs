@@ -1,7 +1,8 @@
 # minibwa-rs
 
-This is a Rust translation of minibwa (commit: `ebc59eaff045`).
+This is a Rust translation of minibwa at [upstream commit `18bd00aaa868`](https://github.com/lh3/minibwa/commit/18bd00aaa868529c9dc5357a59d767d17d5da44a) (0.7-r429).
 
+* 2026-12-15: Updated the Rust crate to 0.3.0 and ported upstream through r429.
 * 2026-08-04: Updated to latest minibwa, 0.6
 * 2026-08-01: CI added; fix for dependency
 
@@ -110,7 +111,7 @@ and is disabled unless the `bin` feature is requested.
 
 ```toml
 [dependencies]
-minibwa-rs = "0.2"
+minibwa-rs = "0.3"
 ```
 
 To build or install the CLI binary, enable the `bin` feature:
@@ -214,7 +215,7 @@ feature and pass an argv vector including the executable name:
 
 ```toml
 [dependencies]
-minibwa-rs = { version = "0.2", features = ["cli"] }
+minibwa-rs = { version = "0.3", features = ["cli"] }
 ```
 
 ```rust
