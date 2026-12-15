@@ -806,6 +806,16 @@ pub fn mb_pestat<H: AsRef<[mb_hit_t]>>(
         if r.lo < 1 {
             r.lo = 1;
         }
+        let below = q.partition_point(|&dist| dist < r.lo as u64);
+        let above = q.len() - q.partition_point(|&dist| dist <= r.hi as u64);
+        let orientation = ["FF", "FR", "RF", "RR"][d];
+        eprintln!(
+            "[M::mb_pestat::{orientation}] low and high boundaries for proper pairs: ({}, {}); {:.2}/{:.2}% pairs are below/above the boundaries",
+            r.lo,
+            r.hi,
+            100.0 * below as f64 / n,
+            100.0 * above as f64 / n,
+        );
     }
 }
 
