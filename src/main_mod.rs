@@ -11,7 +11,7 @@ use crate::l2bit::{l2b_getseq, l2b_load};
 use crate::map_main::{main_map, main_mem};
 use std::io::Write;
 
-pub const MB_VERSION: &str = "0.6-r416";
+pub const MB_VERSION: &str = "0.7-r421";
 
 fn c_str_eq(s: &str, expected: &str) -> bool {
     let len = s.as_bytes().iter().position(|&c| c == 0).unwrap_or(s.len());

@@ -23,7 +23,7 @@ fn cli_prints_translated_top_level_usage_and_version() {
 
     let version = Command::new(rust_bin).arg("version").output().unwrap();
     assert_eq!(version.status.code(), Some(0));
-    assert_eq!(String::from_utf8(version.stdout).unwrap(), "0.6-r416\n");
+    assert_eq!(String::from_utf8(version.stdout).unwrap(), "0.7-r421\n");
     assert!(version.stderr.is_empty());
 }
 
@@ -607,7 +607,7 @@ fn cli_index_truncated_binary_assertions_match_original() {
             let rust_stderr = String::from_utf8(rust.stderr).unwrap();
             let original_stderr = String::from_utf8(original.stderr).unwrap();
             for stderr in [&rust_stderr, &original_stderr] {
-                assert!(stderr.starts_with("[M::main] Version: 0.6-r416\n"));
+                assert!(stderr.starts_with("[M::main] Version: 0.7-r421\n"));
                 assert!(stderr.contains("[M::main] CMD:"));
                 assert!(stderr.contains("[M::main] Real time:"));
             }
@@ -2063,8 +2063,8 @@ fn cli_map_missing_query_file_diagnostic_matches_original() {
     let original_stderr = String::from_utf8(original.stderr).unwrap();
     assert!(rust_stderr.contains(&expected));
     assert!(original_stderr.contains(&expected));
-    assert!(rust_stderr.contains("[M::main] Version: 0.6-r416\n"));
-    assert!(original_stderr.contains("[M::main] Version: 0.6-r416\n"));
+    assert!(rust_stderr.contains("[M::main] Version: 0.7-r421\n"));
+    assert!(original_stderr.contains("[M::main] Version: 0.7-r421\n"));
     assert!(!rust_stderr.contains("os error"));
     assert!(!original_stderr.contains("os error"));
 }
@@ -2140,8 +2140,8 @@ fn cli_map_output_open_failure_footer_matches_original() {
 
     let rust_stderr = String::from_utf8(rust.stderr).unwrap();
     let original_stderr = String::from_utf8(original.stderr).unwrap();
-    assert!(rust_stderr.contains("[M::main] Version: 0.6-r416\n"));
-    assert!(original_stderr.contains("[M::main] Version: 0.6-r416\n"));
+    assert!(rust_stderr.contains("[M::main] Version: 0.7-r421\n"));
+    assert!(original_stderr.contains("[M::main] Version: 0.7-r421\n"));
 }
 
 #[test]
