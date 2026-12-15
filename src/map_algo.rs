@@ -10,7 +10,7 @@ use crate::mbpriv::{
     mb_cstr_prefix, mb_hash64, mb_hash_str, mb_is_sr_mode, KOM_DBG_FLAG, MB_DBG_ANCHOR,
     MB_DBG_QNAME, MB_DBG_SEED,
 };
-use crate::options::{mb_opt_adap, mb_opt_t, MB_F_METH, MB_F_NO_ALN, MB_F_PE, MB_F_PRIMARY5};
+use crate::options::{mb_opt_adap, mb_opt_t, MB_F_METH, MB_F_NO_ALN, MB_F_NO_PAIRING, MB_F_PE, MB_F_PRIMARY5};
 use crate::pe::{mb_hit_t, mb_pair, mb_pestat_t};
 use crate::seed::{
     mb_anchor_sort, mb_anchor_v, mb_anchor_with_scratch, mb_seed_intv, mb_seed_intv_batch,
@@ -1281,9 +1281,9 @@ pub fn mb_set_parent(
 }
 
 /// Original C global function `mb_set_sam_pri` from `minibwa/map-algo.c:330`.
-pub fn mb_set_sam_pri(n: i32, r: &mut [mb_hit_t], is_primary5: i32) {
+pub fn mb_set_sam_pri(n: i32, r: &mut [mb_hit_t], is_primary5: i32) -> i32 {
     if n <= 0 {
-        return;
+        return -1;
     }
     let mut n_pri = 0;
     let mut min_i = -1;
@@ -1304,11 +1304,9 @@ pub fn mb_set_sam_pri(n: i32, r: &mut [mb_hit_t], is_primary5: i32) {
         }
     }
     debug_assert!(n_pri > 0);
-    if is_primary5 != 0 {
-        r[min_i as usize].set_sam_pri(1);
-    } else {
-        r[first_i as usize].set_sam_pri(1);
-    }
+    let primary = if is_primary5 != 0 { min_i } else { first_i };
+    r[primary as usize].set_sam_pri(1);
+    primary
 }
 
 /// Original C global function `mb_select_sub` from `minibwa/map-algo.c:346`.
@@ -2027,7 +2025,7 @@ pub fn mb_map_batch(
         }
         i += 1;
     }
-    if is_pe != 0 && n_seq >= 2 {
+    if is_pe != 0 && n_seq >= 2 && (opt.flag & MB_F_NO_PAIRING) == 0 {
         let mut pes = [mb_pestat_t {
             failed: 1,
             ..Default::default()

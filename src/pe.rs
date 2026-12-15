@@ -1633,6 +1633,8 @@ pub fn mb_pair(
                 }
                 let q = hit[r][idx].clone();
                 for i in 0..n_hit[r] as usize {
+                    hit[r][i].set_sam_pri(0);
+                    hit[r][i].set_proper_pair(0);
                     if i == idx || hit[r][i].id != hit[r][i].parent {
                         continue;
                     }
@@ -1651,7 +1653,18 @@ pub fn mb_pair(
                         hit[r][i].mapq = 0;
                     }
                 }
+                hit[r][idx].set_sam_pri(1);
+                hit[r][idx].set_proper_pair(1);
             }
+            if (opt.flag & MB_F_PRIMARY5) != 0 {
+                let primary0 = mb_set_sam_pri(n_hit[0], &mut hit[0], 1);
+                let primary1 = mb_set_sam_pri(n_hit[1], &mut hit[1], 1);
+                if [primary0, primary1] != paux.i {
+                    hit[0][i0].set_proper_pair(0);
+                    hit[1][i1].set_proper_pair(0);
+                }
+            }
+            return;
         } else {
             let diff = score_se - opt.pen_unpair * opt.a - paux.score;
             let mapq_pe = 6 * diff / opt.a;
@@ -1660,6 +1673,7 @@ pub fn mb_pair(
                     if h.mapq > mapq_pe {
                         h.mapq = mapq_pe;
                     }
+                    h.set_proper_pair(0);
                 }
             }
         }
