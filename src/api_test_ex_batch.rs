@@ -3,7 +3,7 @@
 use crate::align::MB_CIGAR_STR;
 use crate::fastmap::RawKseqReader;
 use crate::map_algo::{
-    mb_idx_ctg_len, mb_idx_ctg_name, mb_idx_destroy, mb_idx_load, mb_map_batch, mb_tbuf_t,
+    mb_idx_ctg_len, mb_idx_ctg_name, mb_idx_destroy, mb_idx_load, mb_tbuf_t, try_mb_map_batch,
 };
 use crate::options::{mb_opt_init, mb_opt_t, MB_F_PE};
 use std::io::Write;
@@ -38,10 +38,37 @@ pub fn process_batch_bytes(
     name: &[Box<str>],
     raw_name: &[Vec<u8>],
 ) -> Vec<u8> {
+    try_process_batch_bytes(opt, idx, tbuf, n_seq, qlen, seq, name, raw_name).unwrap_or_default()
+}
+
+/// Run the batch example's mapping and formatting, returning invalid input errors.
+pub fn try_process_batch_bytes(
+    opt: &mb_opt_t,
+    idx: &crate::map_algo::mb_idx_t,
+    tbuf: Option<&mut mb_tbuf_t>,
+    n_seq: i32,
+    qlen: &[i32],
+    seq: &[Box<str>],
+    name: &[Box<str>],
+    raw_name: &[Vec<u8>],
+) -> std::io::Result<Vec<u8>> {
+    if n_seq < 0
+        || n_seq as usize
+            > qlen
+                .len()
+                .min(seq.len())
+                .min(name.len())
+                .min(raw_name.len())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "batch size exceeds the supplied reads or names",
+        ));
+    }
     let seq_refs = seq.iter().map(|s| &**s).collect::<Vec<_>>();
     let name_refs = name.iter().map(|s| &**s).collect::<Vec<_>>();
-    let mut n_hit = vec![0i32; n_seq.max(0) as usize];
-    let hit = mb_map_batch(
+    let mut n_hit = vec![0i32; n_seq as usize];
+    let hit = try_mb_map_batch(
         opt,
         idx,
         n_seq,
@@ -50,7 +77,7 @@ pub fn process_batch_bytes(
         &mut n_hit,
         tbuf,
         Some(&name_refs),
-    );
+    )?;
     let mut out = Vec::new();
     for k in 0..n_seq as usize {
         for h in hit[k].iter().take(n_hit[k] as usize) {
@@ -80,7 +107,7 @@ pub fn process_batch_bytes(
             out.push(b'\n');
         }
     }
-    out
+    Ok(out)
 }
 
 /// Original C global function `main` from `minibwa/api-test/ex-batch.c:35`.
@@ -123,7 +150,7 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
         );
         raw_name.push(s.name);
         if seq.len() >= opt.sb_seq as usize {
-            out.extend_from_slice(&process_batch_bytes(
+            let result = try_process_batch_bytes(
                 &opt,
                 &idx,
                 None,
@@ -132,7 +159,11 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
                 &seq,
                 &name,
                 &raw_name,
-            ));
+            );
+            match result {
+                Ok(batch) => out.extend_from_slice(&batch),
+                Err(error) => return (1, format!("{error}\n").into_bytes()),
+            }
             qlen.clear();
             seq.clear();
             name.clear();
@@ -140,7 +171,7 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
         }
     }
     if !seq.is_empty() {
-        out.extend_from_slice(&process_batch_bytes(
+        let result = try_process_batch_bytes(
             &opt,
             &idx,
             None,
@@ -149,7 +180,11 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
             &seq,
             &name,
             &raw_name,
-        ));
+        );
+        match result {
+            Ok(batch) => out.extend_from_slice(&batch),
+            Err(error) => return (1, format!("{error}\n").into_bytes()),
+        }
     }
     mb_idx_destroy(Some(idx));
     (0, out)
@@ -167,6 +202,26 @@ fn write_c_str(out: &mut Vec<u8>, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_reports_invalid_batch_inputs() {
+        let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        let seq = ["ACGT".into()];
+        let name = ["read".into()];
+        let raw_name = [b"read".to_vec()];
+        for (n_seq, len) in [(-1, 4), (2, 4), (1, 5)] {
+            let err =
+                try_process_batch_bytes(&opt, &idx, None, n_seq, &[len], &seq, &name, &raw_name)
+                    .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                process_batch_bytes(&opt, &idx, None, n_seq, &[len], &seq, &name, &raw_name,)
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn api_ex_batch_matches_single_api_on_real_chrm_fixture() {

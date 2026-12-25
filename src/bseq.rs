@@ -1,9 +1,10 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
-use flate2::bufread::MultiGzDecoder;
+use crate::diag::{diagln, Diag, LEVEL_ALWAYS};
+use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, Read};
 use std::ptr::NonNull;
 
 const CHECK_PAIR_THRES: u64 = 1000000;
@@ -49,10 +50,8 @@ impl mb_opt_str_t {
     }
 
     #[inline]
-    pub fn as_str(&self) -> &str {
-        unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.ptr.as_ptr(), self.len()))
-        }
+    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(self.as_bytes())
     }
 
     #[inline]
@@ -106,14 +105,6 @@ impl From<&str> for mb_opt_str_t {
     }
 }
 
-impl std::ops::Deref for mb_opt_str_t {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct mb_bseq1_t {
     pub l_seq: u64,
@@ -143,7 +134,8 @@ pub struct mb_bseq_file_s {
     pub records: Vec<kseq_t>,
     pub pos: usize,
     pub s: Option<mb_bseq1_t>,
-    reader: Option<Box<dyn BufRead + Send>>,
+    reader: Box<dyn BufRead + Send>,
+    pub(crate) is_regular_file: bool,
     pending_header: Option<(u8, Vec<u8>)>,
     last_record_name: Option<String>,
     eof: bool,
@@ -151,6 +143,7 @@ pub struct mb_bseq_file_s {
     pub parse_error_after: Option<String>,
     pub parse_error_reported: bool,
     pub suppress_parse_warnings: bool,
+    pub(crate) diag: Diag,
 }
 pub type mb_bseq_file_t = mb_bseq_file_s;
 
@@ -183,22 +176,32 @@ pub fn mb_qname_same(s1: &str, s2: &str) -> i32 {
 
 /// Original C global function `mb_bseq_open` from `minibwa/bseq.c:43`.
 pub fn mb_bseq_open(fn_: Option<&str>) -> Option<mb_bseq_file_t> {
-    let raw: Box<dyn Read + Send> = match fn_ {
-        Some(path) if cstr_path(path) != "-" => Box::new(File::open(cstr_path(path)).ok()?),
-        _ => Box::new(io::stdin()),
+    try_mb_bseq_open(fn_).ok()
+}
+
+/// Open a plain or gzip sequence file, or read from stdin when given `None` or `"-"`.
+pub fn try_mb_bseq_open(fn_: Option<&str>) -> io::Result<mb_bseq_file_t> {
+    let (raw, is_regular_file): (Box<dyn Read + Send>, bool) = match fn_ {
+        Some(path) if cstr_path(path) != "-" => {
+            let file = File::open(cstr_path(path))?;
+            let is_regular_file = file.metadata().is_ok_and(|metadata| metadata.is_file());
+            (Box::new(file), is_regular_file)
+        }
+        _ => (Box::new(io::stdin()), false),
     };
-    let mut buffered = BufReader::new(raw);
-    let is_gzip = buffered.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]);
-    let reader: Box<dyn BufRead + Send> = if is_gzip {
-        Box::new(BufReader::new(MultiGzDecoder::new(buffered)))
-    } else {
-        Box::new(buffered)
-    };
-    Some(mb_bseq_file_t {
+    let mut reader = open_bseq_reader(raw)?;
+    reader.is_regular_file = is_regular_file;
+    Ok(reader)
+}
+
+fn open_bseq_reader(raw: Box<dyn Read + Send>) -> io::Result<mb_bseq_file_t> {
+    let reader = open_maybe_gzip(raw, DEFAULT_INPUT_BUFFER)?;
+    Ok(mb_bseq_file_t {
         records: Vec::new(),
         pos: 0,
         s: None,
-        reader: Some(reader),
+        reader,
+        is_regular_file: false,
         pending_header: None,
         last_record_name: None,
         eof: false,
@@ -206,6 +209,7 @@ pub fn mb_bseq_open(fn_: Option<&str>) -> Option<mb_bseq_file_t> {
         parse_error_after: None,
         parse_error_reported: false,
         suppress_parse_warnings: false,
+        diag: Diag::process(),
     })
 }
 
@@ -227,8 +231,16 @@ pub fn kstrdup(s: &str) -> String {
 
 /// Original C static function `kseq2bseq` from `minibwa/bseq.c:70`.
 pub fn kseq2bseq(ks: kseq_t, s: &mut mb_bseq1_t, with_qual: i32, with_comment: i32) {
+    kseq_to_bseq(ks, s, with_qual, with_comment, &Diag::process());
+}
+
+fn kseq_to_bseq(ks: kseq_t, s: &mut mb_bseq1_t, with_qual: i32, with_comment: i32, diag: &Diag) {
     if ks.name.is_empty() {
-        eprintln!("[WARNING]\u{1b}[1;31m empty sequence name in the input.\u{1b}[0m");
+        diagln!(
+            diag,
+            LEVEL_ALWAYS,
+            "[WARNING]\u{1b}[1;31m empty sequence name in the input.\u{1b}[0m"
+        );
     }
     s.name = ks.name.into_boxed_str();
     let mut seq = ks.seq.into_bytes();
@@ -251,109 +263,148 @@ pub fn kseq2bseq(ks: kseq_t, s: &mut mb_bseq1_t, with_qual: i32, with_comment: i
     };
 }
 
-fn strip_kseq_line_ending(bytes: &mut Vec<u8>) {
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-    }
-    if bytes.len() > 1 && bytes.last() == Some(&b'\r') {
-        bytes.pop();
+pub(crate) fn append_kseq_line(field: &mut Vec<u8>, line: &[u8]) {
+    field.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+    // kseq removes a trailing CR using the length of the accumulated field.
+    if field.len() > 1 && field.last() == Some(&b'\r') {
+        field.pop();
     }
 }
 
-macro_rules! kseq_read {
-    ($fp:expr) => {{
-        (|| -> Option<kseq_t> {
-            let fp = &mut *$fp;
-            if fp.parse_error || fp.eof {
-                return None;
+pub(crate) fn is_kseq_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t'..=b'\r')
+}
+
+fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Option<kseq_t>> {
+    if fp.parse_error || fp.eof {
+        return Ok(None);
+    }
+    let (start_ch, header) = if let Some(header) = fp.pending_header.take() {
+        header
+    } else {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = fp.reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                fp.eof = true;
+                return Ok(None);
             }
-            let (start_ch, header) = if let Some(header) = fp.pending_header.take() {
-                header
-            } else {
-                let reader = fp.reader.as_mut()?;
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    let n = reader.read_until(b'\n', &mut line).ok()?;
-                    if n == 0 {
-                        fp.eof = true;
-                        return None;
-                    }
-                    if let Some(pos) = line.iter().position(|&c| c == b'>' || c == b'@') {
-                        let start_ch = line[pos];
-                        let mut header = line[pos + 1..].to_vec();
-                        strip_kseq_line_ending(&mut header);
-                        break (start_ch, header);
-                    }
-                }
-            };
-            let split = header
-                .iter()
-                .position(|&c| c.is_ascii_whitespace())
-                .unwrap_or(header.len());
-            let name = String::from_utf8_lossy(&header[..split]).into_owned();
-            let comment = if split < header.len() {
-                header[split + 1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            let mut seq = Vec::new();
-            let mut saw_plus = false;
-            let mut line = Vec::new();
+            if let Some(pos) = line.iter().position(|&c| c == b'>' || c == b'@') {
+                break (line[pos], line[pos + 1..].to_vec());
+            }
+        }
+    };
+    if header.is_empty() {
+        fp.eof = true;
+        return Ok(None);
+    }
+    let split = header
+        .iter()
+        .position(|&c| is_kseq_space(c))
+        .unwrap_or(header.len());
+    let name = String::from_utf8_lossy(&header[..split]).into_owned();
+    let mut comment = Vec::new();
+    if let Some(rest) = header.get(split + 1..) {
+        append_kseq_line(&mut comment, rest);
+    }
+    let mut seq = Vec::new();
+    let mut plus_complete = None;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = fp.reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            fp.eof = true;
+            break;
+        }
+        if line.first() == Some(&b'\n') {
+            continue;
+        }
+        if line[0] == b'>' || line[0] == b'@' {
+            fp.pending_header = Some((line[0], line[1..].to_vec()));
+            break;
+        }
+        if line[0] == b'+' {
+            plus_complete = Some(line.ends_with(b"\n"));
+            break;
+        }
+        append_kseq_line(&mut seq, &line);
+    }
+    let validate = FALLIBLE && cfg!(feature = "validateinput");
+    if validate && start_ch == b'@' && plus_complete.is_none() {
+        fp.parse_error = true;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("FASTQ record '{name}' is missing the '+' separator"),
+        ));
+    }
+    let mut qual = Vec::new();
+    if let Some(plus_complete) = plus_complete {
+        let mut saw_quality = false;
+        if plus_complete {
             loop {
                 line.clear();
-                let n = fp.reader.as_mut()?.read_until(b'\n', &mut line).ok()?;
-                if n == 0 {
+                if fp.reader.read_until(b'\n', &mut line)? == 0 {
                     fp.eof = true;
                     break;
                 }
-                if line.first() == Some(&b'\n') {
-                    continue;
-                }
-                if line[0] == b'>' || line[0] == b'@' {
-                    let mut header = line[1..].to_vec();
-                    strip_kseq_line_ending(&mut header);
-                    fp.pending_header = Some((line[0], header));
+                saw_quality = true;
+                append_kseq_line(&mut qual, &line);
+                if qual.len() >= seq.len() {
                     break;
                 }
-                if line[0] == b'+' {
-                    saw_plus = true;
-                    break;
-                }
-                strip_kseq_line_ending(&mut line);
-                seq.extend_from_slice(&line);
             }
-            let mut qual = Vec::new();
-            if saw_plus {
-                while qual.len() < seq.len() {
-                    line.clear();
-                    let n = fp.reader.as_mut()?.read_until(b'\n', &mut line).ok()?;
-                    if n == 0 {
-                        fp.eof = true;
-                        break;
-                    }
-                    strip_kseq_line_ending(&mut line);
-                    qual.extend_from_slice(&line);
-                    if qual.len() >= seq.len() {
-                        break;
-                    }
-                }
-                if qual.len() != seq.len() {
-                    fp.parse_error = true;
-                    return None;
-                }
+        }
+        if !plus_complete || (validate && !saw_quality) {
+            fp.parse_error = true;
+            if validate {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("FASTQ record '{name}' is missing the quality line"),
+                ));
             }
-            fp.pos += 1;
-            let rec = kseq_t {
-                name,
-                comment,
-                seq: String::from_utf8(seq).unwrap(),
-                qual,
-            };
-            fp.last_record_name = Some(rec.name.clone());
-            Some(rec)
-        })()
-    }};
+            return Ok(None);
+        }
+        if qual.len() != seq.len() {
+            fp.parse_error = true;
+            if validate {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "FASTQ record '{name}' has {} bases and {} quality bytes",
+                        seq.len(),
+                        qual.len()
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
+    }
+    let rec = kseq_t {
+        name,
+        comment,
+        seq: String::from_utf8(seq)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        qual,
+    };
+    fp.pos += 1;
+    fp.last_record_name = Some(rec.name.clone());
+    Ok(Some(rec))
+}
+
+fn next_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Option<kseq_t>> {
+    match read_record::<FALLIBLE>(fp) {
+        Ok(record) => Ok(record),
+        Err(error) => {
+            fp.eof = true;
+            if FALLIBLE {
+                Err(error)
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Original C global function `mb_bseq_read` from `minibwa/bseq.c:85`.
@@ -364,12 +415,56 @@ pub fn mb_bseq_read(
     with_comment: i32,
     frag_mode: i32,
     min_cnt: i32,
-    mut max_chunk_size: i64,
+    max_chunk_size: i64,
     n_: &mut i32,
 ) -> Vec<mb_bseq1_t> {
+    let records = read_chunk::<false>(
+        fp,
+        chunk_size,
+        with_qual,
+        with_comment,
+        frag_mode,
+        min_cnt,
+        max_chunk_size,
+    )
+    .unwrap_or_default();
+    *n_ = records.len() as i32;
+    records
+}
+
+/// Read a batch of sequences and report I/O failures. With `validateinput`,
+/// malformed FASTQ records also return `InvalidData`.
+pub fn try_mb_bseq_read(
+    fp: &mut mb_bseq_file_t,
+    chunk_size: i64,
+    with_qual: i32,
+    with_comment: i32,
+    frag_mode: i32,
+    min_cnt: i32,
+    max_chunk_size: i64,
+) -> io::Result<Vec<mb_bseq1_t>> {
+    read_chunk::<true>(
+        fp,
+        chunk_size,
+        with_qual,
+        with_comment,
+        frag_mode,
+        min_cnt,
+        max_chunk_size,
+    )
+}
+
+fn read_chunk<const FALLIBLE: bool>(
+    fp: &mut mb_bseq_file_t,
+    chunk_size: i64,
+    with_qual: i32,
+    with_comment: i32,
+    frag_mode: i32,
+    min_cnt: i32,
+    mut max_chunk_size: i64,
+) -> io::Result<Vec<mb_bseq1_t>> {
     let mut size = 0i64;
     let mut a = Vec::new();
-    *n_ = 0;
     if let Some(s) = fp.s.take() {
         size = s.l_seq as i64;
         a.push(s);
@@ -377,9 +472,9 @@ pub fn mb_bseq_read(
     if max_chunk_size < chunk_size {
         max_chunk_size = chunk_size;
     }
-    while let Some(ks) = kseq_read!(fp) {
+    while let Some(ks) = next_record::<FALLIBLE>(fp)? {
         let mut s = mb_bseq1_t::default();
-        kseq2bseq(ks, &mut s, with_qual, with_comment);
+        kseq_to_bseq(ks, &mut s, with_qual, with_comment, &fp.diag);
         size += s.l_seq as i64;
         a.push(s);
         let to_stop = chunk_size <= 0
@@ -392,9 +487,9 @@ pub fn mb_bseq_read(
                     .map(|x| x.l_seq < CHECK_PAIR_THRES)
                     .unwrap_or(false)
             {
-                while let Some(ks) = kseq_read!(fp) {
+                while let Some(ks) = next_record::<FALLIBLE>(fp)? {
                     let mut s = mb_bseq1_t::default();
-                    kseq2bseq(ks, &mut s, with_qual, with_comment);
+                    kseq_to_bseq(ks, &mut s, with_qual, with_comment, &fp.diag);
                     if mb_qname_same(&s.name, &a[a.len() - 1].name) != 0 {
                         a.push(s);
                     } else {
@@ -408,19 +503,22 @@ pub fn mb_bseq_read(
     }
     if fp.parse_error && !fp.parse_error_reported && !fp.suppress_parse_warnings {
         if let Some(last) = a.last() {
-            eprintln!(
-                    "[WARNING]\u{1b}[1;31m failed to parse the FASTA/FASTQ record next to '{}'. Continue anyway.\u{1b}[0m",
-                    last.name
-                );
+            diagln!(
+                fp.diag,
+                LEVEL_ALWAYS,
+                "[WARNING]\u{1b}[1;31m failed to parse the FASTA/FASTQ record next to '{}'. Continue anyway.\u{1b}[0m",
+                last.name
+            );
         } else {
-            eprintln!(
-                    "[WARNING]\u{1b}[1;31m failed to parse the first FASTA/FASTQ record. Continue anyway.\u{1b}[0m"
-                );
+            diagln!(
+                fp.diag,
+                LEVEL_ALWAYS,
+                "[WARNING]\u{1b}[1;31m failed to parse the first FASTA/FASTQ record. Continue anyway.\u{1b}[0m"
+            );
         }
         fp.parse_error_reported = true;
     }
-    *n_ = a.len() as i32;
-    a
+    Ok(a)
 }
 
 /// Original C global function `mb_bseq_read_frag` from `minibwa/bseq.c:133`.
@@ -432,17 +530,43 @@ pub fn mb_bseq_read_frag(
     with_comment: i32,
     n_: &mut i32,
 ) -> Vec<mb_bseq1_t> {
+    let count = (n_fp.max(0) as usize).min(fp.len());
+    let records = read_fragments::<false>(&mut fp[..count], chunk_size, with_qual, with_comment)
+        .unwrap_or_default();
+    *n_ = records.len() as i32;
+    records
+}
+
+/// Read corresponding sequences across input files and report I/O failures.
+/// With `validateinput`, malformed FASTQ records and unequal input record
+/// counts also return `InvalidData`.
+pub fn try_mb_bseq_read_frag(
+    fp: &mut [mb_bseq_file_t],
+    chunk_size: i64,
+    with_qual: i32,
+    with_comment: i32,
+) -> io::Result<Vec<mb_bseq1_t>> {
+    read_fragments::<true>(fp, chunk_size, with_qual, with_comment)
+}
+
+fn read_fragments<const FALLIBLE: bool>(
+    fp: &mut [mb_bseq_file_t],
+    chunk_size: i64,
+    with_qual: i32,
+    with_comment: i32,
+) -> io::Result<Vec<mb_bseq1_t>> {
     let mut size = 0i64;
     let mut a = Vec::new();
-    *n_ = 0;
-    if n_fp < 1 {
-        return a;
+    let n_fp = fp.len();
+    if n_fp == 0 {
+        return Ok(a);
     }
+    let diag = fp[0].diag.clone();
     loop {
-        let mut read = Vec::with_capacity(n_fp as usize);
+        let mut read = Vec::with_capacity(n_fp);
         let mut n_read = 0;
-        for f in fp.iter_mut().take(n_fp as usize) {
-            let rec = kseq_read!(f);
+        for f in &mut *fp {
+            let rec = next_record::<FALLIBLE>(f)?;
             if rec.is_some() {
                 n_read += 1;
             }
@@ -450,15 +574,23 @@ pub fn mb_bseq_read_frag(
         }
         if n_read < n_fp {
             if n_read > 0 {
-                eprintln!(
-                        "[W::mb_bseq_read_frag]\u{1b}[1;31m query files have different number of records; extra records skipped.\u{1b}[0m"
-                    );
+                if FALLIBLE && cfg!(feature = "validateinput") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "query files have different number of records",
+                    ));
+                }
+                diagln!(
+                    diag,
+                    LEVEL_ALWAYS,
+                    "[W::mb_bseq_read_frag]\u{1b}[1;31m query files have different number of records; extra records skipped.\u{1b}[0m"
+                );
             }
             break;
         }
         for rec in read.into_iter().flatten() {
             let mut s = mb_bseq1_t::default();
-            kseq2bseq(rec, &mut s, with_qual, with_comment);
+            kseq_to_bseq(rec, &mut s, with_qual, with_comment, &diag);
             size += s.l_seq as i64;
             a.push(s);
         }
@@ -466,8 +598,7 @@ pub fn mb_bseq_read_frag(
             break;
         }
     }
-    *n_ = a.len() as i32;
-    a
+    Ok(a)
 }
 
 /// Original C global function `mb_bseq_eof` from `minibwa/bseq.c:163`.
@@ -478,6 +609,121 @@ pub fn mb_bseq_eof(fp: &mb_bseq_file_t) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_fastq_uses_kseq_crlf_handling_for_each_field() {
+        let input = &b"@r\r\nAC\r\n\r\nGT\r\n+\r\n!!\r\n\r\n##\r\n"[..];
+        let mut reader = open_bseq_reader(Box::new(input)).unwrap();
+        let records = try_mb_bseq_read(&mut reader, 100, 1, 0, 0, 0, 100).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(&*records[0].seq, "ACGT");
+        assert_eq!(records[0].qual.as_ref().unwrap().as_bytes(), b"!!##");
+    }
+
+    #[test]
+    fn optional_text_checks_utf8_without_altering_bytes() {
+        let value = mb_opt_str_t::from_bytes(b"comment\xff");
+        assert_eq!(value.as_bytes(), b"comment\xff");
+        assert!(value.as_str().is_err());
+        assert_eq!(
+            mb_opt_str_t::from("valid text").as_str().unwrap(),
+            "valid text"
+        );
+    }
+
+    #[test]
+    fn fallible_read_reports_io_errors() {
+        struct ReadThenFail(Option<&'static [u8]>);
+
+        impl Read for ReadThenFail {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut bytes = self.0.take().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::ConnectionReset, "test input failure")
+                })?;
+                bytes.read(buf)
+            }
+        }
+
+        let mut reader =
+            open_bseq_reader(Box::new(ReadThenFail(Some(b">read\nACGT\n")))).expect("open fixture");
+        let error = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn fallible_read_reports_invalid_sequence_encoding() {
+        let mut reader =
+            open_bseq_reader(Box::new(&b">read\nAC\xffT\n"[..])).expect("open fixture");
+        let error = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn kseq_name_stops_at_vertical_tab() {
+        let mut reader =
+            open_bseq_reader(Box::new(&b">read\x0bcomment\nACGT\n"[..])).expect("open fixture");
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 1, 0, 0, 100).expect("read sequence");
+        assert_eq!(&*records[0].name, "read");
+        assert_eq!(records[0].comment.as_ref().unwrap().as_bytes(), b"comment");
+    }
+
+    #[test]
+    fn kseq_trims_carriage_return_based_on_comment_length() {
+        let input = &b">first \r\nACGT\n>second a\r\nACGT\n>"[..];
+        let mut reader = open_bseq_reader(Box::new(input)).unwrap();
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 1, 0, 0, 100).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].comment.as_ref().unwrap().as_bytes(), b"\r");
+        assert_eq!(records[1].comment.as_ref().unwrap().as_bytes(), b"a");
+    }
+
+    #[test]
+    fn zero_length_fastq_record_consumes_its_quality_line() {
+        let input = &b"@empty\n\n+\n\n@next\nACGT\n+\n!!!!\n"[..];
+        let mut reader = open_bseq_reader(Box::new(input)).unwrap();
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].seq.is_empty());
+        assert_eq!(&*records[1].name, "next");
+    }
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn fallible_reads_reject_malformed_fastq_with_validation() {
+        for (src, diagnostic) in [
+            (&b"@read\nACGT\n"[..], "missing the '+' separator"),
+            (&b"@read\n+"[..], "missing the quality line"),
+            (&b"@read\n+\n"[..], "missing the quality line"),
+            (&b"@read\n+\n@after\n"[..], "0 bases and 6 quality bytes"),
+            (&b"@read\nACGT\n+\n!!\n"[..], "4 bases and 2 quality bytes"),
+            (
+                &b"@read\nACGT\n+\n!!!!!\n"[..],
+                "4 bases and 5 quality bytes",
+            ),
+        ] {
+            let mut reader = open_bseq_reader(Box::new(src)).expect("open fixture");
+            let error = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(diagnostic));
+
+            let mut readers = [
+                open_bseq_reader(Box::new(&b"@read\nACGT\n+\n!!!!\n"[..])).expect("open mate"),
+                open_bseq_reader(Box::new(src)).expect("open fixture"),
+            ];
+            let error = try_mb_bseq_read_frag(&mut readers, 100, 0, 0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(diagnostic));
+        }
+    }
+
+    #[cfg(not(feature = "validateinput"))]
+    #[test]
+    fn fallible_read_accepts_fastq_without_separator_by_default() {
+        let mut reader = open_bseq_reader(Box::new(&b"@read\nACGT\n"[..])).expect("open fixture");
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).expect("read sequence");
+        assert_eq!(records.len(), 1);
+        assert_eq!(&*records[0].seq, "ACGT");
+    }
 
     #[test]
     fn qname_helpers_strip_pair_suffixes() {

@@ -1,22 +1,24 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
 use crate::bseq::{
-    mb_bseq1_t, mb_bseq_close, mb_bseq_file_t, mb_bseq_open, mb_bseq_read, mb_bseq_read_frag,
-    mb_qname_same,
+    mb_bseq1_t, mb_bseq_file_t, mb_qname_same, try_mb_bseq_open, try_mb_bseq_read,
+    try_mb_bseq_read_frag,
 };
 use crate::bwt::mb_sai_v;
-use crate::format::{mb_escape, mb_fmt_sam_hdr, mb_format};
+use crate::diag::{diagln, Diag, LEVEL_ALWAYS, LEVEL_ERROR, LEVEL_MESSAGE, LEVEL_WARNING};
+use crate::format::{mb_escape, mb_fmt_sam_hdr_with_rg, mb_format_with_rg};
+use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
 use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
 use crate::kommon::{
-    kom_atof, kom_panic, kom_parse_num, kom_percent_cpu, kom_realtime, kom_strtol, kstring_t,
+    kom_atof, kom_atoi, kom_parse_num, kom_percent_cpu, kom_realtime, kom_strtol, kstring_t,
     KOM_NT4_TABLE,
 };
-use crate::kthread::kt_for_parallel;
+use crate::kthread::kt_for_rayon;
 use crate::l2bit::l2b_meth_t;
 use crate::main::MB_VERSION;
 use crate::map_algo::{
     mb_idx_load, mb_idx_load_mmap, mb_idx_t, mb_map_sai, mb_tbuf_destroy, mb_tbuf_init,
-    mb_tbuf_reset, mb_tbuf_t,
+    mb_tbuf_reset, mb_tbuf_t, validate_mapping_index,
 };
 use crate::mbpriv::{
     mb_cstr_prefix, KOM_DBG_FLAG, MB_DBG_ALN_PE, MB_DBG_ALN_SEQ, MB_DBG_ANCHOR, MB_DBG_AN_POS,
@@ -28,19 +30,13 @@ use crate::options::{
     MB_F_PE, MB_F_PE_PREDEF, MB_F_PRIMARY5, MB_F_SUPP_SOFT, MB_F_WRITE_CS, MB_F_WRITE_DS,
     MB_F_WRITE_MD,
 };
-use crate::pe::{mb_hit_buf_t, mb_hit_t, mb_pair, mb_pestat, mb_pestat_t};
-use crate::seed::mb_seed_intv_batch;
-use flate2::bufread::MultiGzDecoder;
+use crate::pe::{mb_hit_buf_t, mb_hit_t, mb_pair, mb_pestat_t, pestat};
+use crate::seed::seed_intv_batch_with;
 use rayon::ThreadPool;
-use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
+use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::{fs, io::BufWriter, io::Write};
-
-thread_local! {
-    static MAIN_MAP_OUTPUT_WRITER: RefCell<Option<*mut dyn Write>> = RefCell::new(None);
-}
 
 fn c_strerror(errno: i32) -> String {
     std::io::Error::from_raw_os_error(errno)
@@ -58,6 +54,26 @@ fn c_str_eq(s: &str, expected: &str) -> bool {
     c_str(s).as_bytes() == expected.as_bytes()
 }
 
+#[derive(Clone, Copy)]
+struct MappingHeader<'a> {
+    text: Option<&'a str>,
+    read_group: Option<&'a str>,
+}
+
+impl<'a> MappingHeader<'a> {
+    fn from_text(text: Option<&'a str>) -> Self {
+        let read_group = text.and_then(|text| {
+            let mut groups = text.lines().filter_map(|line| {
+                let fields = line.strip_prefix("@RG\t")?;
+                fields.split('\t').find_map(|field| field.strip_prefix("ID:"))
+            });
+            let id = groups.next()?;
+            (groups.next().is_none() && !id.is_empty()).then_some(id)
+        });
+        Self { text, read_group }
+    }
+}
+
 pub struct pipeline_t<'a, 'w, 'p> {
     pub n_fp: i32,
     pub n_threads: i32,
@@ -70,7 +86,7 @@ pub struct pipeline_t<'a, 'w, 'p> {
     pub worker_pool: Option<&'p ThreadPool>,
     pub output: String,
     pub output_writer: Option<&'w mut dyn Write>,
-    pub output_error: bool,
+    pub(crate) diag: Diag,
 }
 
 #[derive(Debug)]
@@ -133,11 +149,11 @@ unsafe impl Send for SeBatchScratch {}
 unsafe impl Sync for SeBatchScratch {}
 
 impl SeBatchScratch {
-    unsafe fn get(self, tid: usize) -> &'static mut mb_tbuf_t {
+    unsafe fn with(self, tid: usize, f: impl FnOnce(&mut mb_tbuf_t)) {
         debug_assert!(tid < self.len);
-        // SAFETY: Rayon runs at most one task on a worker thread at a time.
-        // Each worker indexes its own scratch buffer by current_thread_index().
-        unsafe { &mut *self.tbuf.add(tid.min(self.len - 1)) }
+        // SAFETY: Each logical worker exclusively uses the scratch buffer
+        // at its ID, and the scoped tasks finish before scratch is released.
+        unsafe { f(&mut *self.tbuf.add(tid)) }
     }
 }
 
@@ -275,25 +291,29 @@ fn worker_for_se_batch_collect_view(
         }
     });
     debug_assert_eq!(p, n);
-    let mut seq = std::mem::take(&mut b.se_seq_ptrs);
-    seq.clear();
-    seq.reserve(n.saturating_sub(seq.capacity()));
+    let mut offsets = std::mem::take(&mut b.se_seq_offsets);
+    offsets.clear();
+    offsets.reserve(n.saturating_sub(offsets.capacity()));
     let mut range_st = 0usize;
     for &l in &len {
-        seq.push(unsafe { buf.as_ptr().add(range_st) } as usize);
+        offsets.push(range_st);
         range_st += l as usize;
     }
     crate::stage_time::measure(crate::stage_time::Bucket::Seed, || {
-        mb_seed_intv_batch(
-            (),
-            &idx.bwt,
-            n as i32,
-            &len,
-            unsafe { std::slice::from_raw_parts(seq.as_ptr() as *const *const u8, seq.len()) },
-            opt.min_len,
-            opt.max_sub_occ,
-            &mut sai,
-        );
+        // SAFETY: the encoder appended each query's length in bytes in
+        // order. The offsets and lengths describe disjoint slices of buf.
+        unsafe {
+            seed_intv_batch_with(
+                (),
+                &idx.bwt,
+                n as i32,
+                &len,
+                |i| buf.as_ptr().add(offsets[i]),
+                opt.min_len,
+                opt.max_sub_occ,
+                &mut sai,
+            );
+        }
     });
     p = 0;
     for k in 0..view.sb_cnt[sb_i] as usize {
@@ -335,7 +355,7 @@ fn worker_for_se_batch_collect_view(
     let _ = tid;
     b.se_len = len;
     b.se_buf = buf;
-    b.se_seq_ptrs = seq;
+    b.se_seq_offsets = offsets;
     b.se_sai = sai;
     mb_tbuf_reset(b, opt.cap_kalloc);
     crate::stage_time::flush_local();
@@ -372,7 +392,7 @@ fn worker_for_se_batch_collect(
 }
 
 /// Original C static function `worker_for_se_batch` from `minibwa/map-main.c:33`.
-pub fn worker_for_se_batch(s: &mut step_t<'_>, i: i64, tid: i32) {
+fn worker_for_se_batch(s: &mut step_t<'_>, i: i64, tid: i32) {
     for (idx, n_hit, hit) in worker_for_se_batch_collect(s, i, tid) {
         s.n_hit[idx] = n_hit;
         s.hit[idx] = mb_hit_buf_t::from_vec(hit);
@@ -413,7 +433,7 @@ fn worker_for_pe_collect(
 }
 
 /// Original C static function `worker_for_pe` from `minibwa/map-main.c:82`.
-pub fn worker_for_pe(s: &mut step_t<'_>, i: i64, tid: i32) {
+fn worker_for_pe(s: &mut step_t<'_>, i: i64, tid: i32) {
     let frag = i.max(0) as usize;
     if s.seg_cnt[frag] != 2 {
         return;
@@ -447,128 +467,160 @@ pub fn worker_for_pe(s: &mut step_t<'_>, i: i64, tid: i32) {
 }
 
 /// Original C static function `worker_pipeline` from `minibwa/map-main.c:98`.
-pub fn worker_pipeline<'a, 'w, 'p>(
+type BatchReader<'a> = dyn FnMut() -> io::Result<Vec<mb_bseq1_t>> + Send + 'a;
+
+fn read_mapping_step<'a>(
+    p: &mut pipeline_t<'a, '_, '_>,
+    read_batch: Option<&mut BatchReader<'_>>,
+) -> io::Result<Option<step_t<'a>>> {
+    const MIN_READ_CNT: i32 = 40000;
+    let opt = p.opt;
+    let with_qual = ((opt.flag & MB_F_PAF) == 0) as i32;
+    let with_comment = ((opt.flag & MB_F_COPY_COMMENT) != 0) as i32;
+    let frag_mode = (p.n_fp > 1 || (opt.flag & MB_F_PE) != 0) as i32;
+    let validate_batch = read_batch.is_some();
+    let mut seq = crate::stage_time::measure(crate::stage_time::Bucket::ReadIo, || {
+        if let Some(read_batch) = read_batch {
+            read_batch()
+        } else if p.n_fp > 1 {
+            try_mb_bseq_read_frag(&mut p.fp, p.mb_size, with_qual, with_comment)
+        } else {
+            try_mb_bseq_read(
+                &mut p.fp[0],
+                p.mb_size,
+                with_qual,
+                with_comment,
+                frag_mode,
+                MIN_READ_CNT,
+                opt.max_mb_size,
+            )
+        }
+    })?;
+    if seq.is_empty() {
+        return Ok(None);
+    }
+    let n_seq = i32::try_from(seq.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many reads in a batch"))?;
+    let n_workers = p.worker_pool.map_or(1, |pool| {
+        pool.current_num_threads().min(opt.n_thread as usize)
+    });
+    let mut s = step_t {
+        opt,
+        idx: p.idx,
+        n_seq,
+        n_frag: 0,
+        n_sb: 0,
+        n_pe: 0,
+        n_hit: vec![0; n_seq as usize],
+        seg_off: vec![0; n_seq as usize],
+        seg_cnt: vec![0; n_seq as usize],
+        sb_off: vec![0; n_seq as usize + 1],
+        sb_cnt: vec![0; n_seq as usize + 1],
+        pes: [mb_pestat_t {
+            failed: 1,
+            ..Default::default()
+        }; 4],
+        hit: vec![mb_hit_buf_t::default(); n_seq as usize],
+        tbuf: Vec::with_capacity(n_workers),
+        seq: Vec::new(),
+    };
+    for t in &mut seq {
+        if validate_batch
+            && (t.l_seq != t.seq.len() as u64
+                || t.qual
+                    .as_ref()
+                    .is_some_and(|quality| quality.as_bytes().len() != t.seq.len()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "inconsistent read sequence or quality length",
+            ));
+        }
+        if t.l_seq > i32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "read length exceeds the mapper's supported range",
+            ));
+        }
+        t.id = p.n_seq as u64;
+        p.n_seq += 1;
+    }
+    for _ in 0..n_workers {
+        s.tbuf
+            .push(mb_tbuf_init(((opt.flag & MB_F_NO_KALLOC) != 0) as i32));
+    }
+    s.seq = seq;
+    let mut j = 0usize;
+    for i in 1..=s.n_seq as usize {
+        if i == s.n_seq as usize
+            || frag_mode == 0
+            || mb_qname_same(&s.seq[i - 1].name, &s.seq[i].name) == 0
+        {
+            if i - j > 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("query '{}' has more than two segments", s.seq[j].name),
+                ));
+            }
+            s.seg_cnt[s.n_frag as usize] = (i - j) as i32;
+            s.seg_off[s.n_frag as usize] = j as i32;
+            s.n_frag += 1;
+            if i - j == 2 {
+                s.n_pe += 1;
+            }
+            j = i;
+        }
+    }
+    if s.n_pe > 0 {
+        for i in 0..s.n_frag as usize {
+            if s.seg_cnt[i] != 2 {
+                continue;
+            }
+            let j0 = s.seg_off[i] as usize;
+            let j1 = j0 + 1;
+            let l0 = s.seq[j0].name.len();
+            let l1 = s.seq[j1].name.len();
+            if l0 >= 3
+                && l0 == l1
+                && s.seq[j0].name.as_bytes()[l0 - 1] != s.seq[j1].name.as_bytes()[l1 - 1]
+                && s.seq[j0].name.as_bytes()[l0 - 2] == b'/'
+            {
+                s.seq[j0].name = s.seq[j0].name[..l0 - 2].into();
+                s.seq[j1].name = s.seq[j1].name[..l1 - 2].into();
+            }
+        }
+    }
+    let mut sb_len = 0i64;
+    let mut sb_off = 0usize;
+    for i in 0..s.n_frag as usize {
+        if sb_len >= i64::from(opt.sb_len) || i - sb_off >= opt.sb_seq as usize {
+            s.sb_off[s.n_sb as usize] = sb_off as i32;
+            s.sb_cnt[s.n_sb as usize] = (i - sb_off) as i32;
+            s.n_sb += 1;
+            sb_len = 0;
+            sb_off = i;
+        }
+        for j in 0..s.seg_cnt[i] as usize {
+            sb_len += s.seq[s.seg_off[i] as usize + j].l_seq as i64;
+        }
+    }
+    s.sb_off[s.n_sb as usize] = sb_off as i32;
+    s.sb_cnt[s.n_sb as usize] = (s.n_frag as usize - sb_off) as i32;
+    s.n_sb += 1;
+    Ok(Some(s))
+}
+
+fn worker_pipeline<'a, 'w, 'p>(
     p: &mut pipeline_t<'a, 'w, 'p>,
     step: i32,
     input: Option<step_t<'a>>,
-) -> Option<step_t<'a>> {
-    const MIN_READ_CNT: i32 = 40000;
+    read_group: Option<&str>,
+) -> io::Result<Option<step_t<'a>>> {
     let opt = p.opt;
-    if step == 0 {
-        let with_qual = ((opt.flag & MB_F_PAF) == 0) as i32;
-        let with_comment = ((opt.flag & MB_F_COPY_COMMENT) != 0) as i32;
-        let frag_mode = (p.n_fp > 1 || (opt.flag & MB_F_PE) != 0) as i32;
-        let mut n_seq = 0;
-        let mut seq = crate::stage_time::measure(crate::stage_time::Bucket::ReadIo, || {
-            if p.n_fp > 1 {
-                mb_bseq_read_frag(
-                    p.n_fp,
-                    &mut p.fp,
-                    p.mb_size,
-                    with_qual,
-                    with_comment,
-                    &mut n_seq,
-                )
-            } else {
-                mb_bseq_read(
-                    &mut p.fp[0],
-                    p.mb_size,
-                    with_qual,
-                    with_comment,
-                    frag_mode,
-                    MIN_READ_CNT,
-                    opt.max_mb_size,
-                    &mut n_seq,
-                )
-            }
-        });
-        if seq.is_empty() {
-            return None;
-        }
-        let mut s = step_t {
-            opt,
-            idx: p.idx,
-            n_seq,
-            n_frag: 0,
-            n_sb: 0,
-            n_pe: 0,
-            n_hit: vec![0; n_seq as usize],
-            seg_off: vec![0; n_seq as usize],
-            seg_cnt: vec![0; n_seq as usize],
-            sb_off: vec![0; n_seq as usize + 1],
-            sb_cnt: vec![0; n_seq as usize + 1],
-            pes: [mb_pestat_t {
-                failed: 1,
-                ..Default::default()
-            }; 4],
-            hit: vec![mb_hit_buf_t::default(); n_seq as usize],
-            tbuf: Vec::with_capacity(opt.n_thread.max(1) as usize),
-            seq: Vec::new(),
+    if step == 1 {
+        let Some(mut s) = input else {
+            return Ok(None);
         };
-        for t in &mut seq {
-            t.id = p.n_seq as u64;
-            p.n_seq += 1;
-        }
-        for _ in 0..opt.n_thread.max(1) {
-            s.tbuf
-                .push(mb_tbuf_init(((opt.flag & MB_F_NO_KALLOC) != 0) as i32));
-        }
-        s.seq = seq;
-        let mut j = 0usize;
-        for i in 1..=s.n_seq as usize {
-            if i == s.n_seq as usize
-                || frag_mode == 0
-                || mb_qname_same(&s.seq[i - 1].name, &s.seq[i].name) == 0
-            {
-                debug_assert!(i - j <= 2);
-                s.seg_cnt[s.n_frag as usize] = (i - j) as i32;
-                s.seg_off[s.n_frag as usize] = j as i32;
-                s.n_frag += 1;
-                if i - j == 2 {
-                    s.n_pe += 1;
-                }
-                j = i;
-            }
-        }
-        if s.n_pe > 0 {
-            for i in 0..s.n_frag as usize {
-                if s.seg_cnt[i] != 2 {
-                    continue;
-                }
-                let j0 = s.seg_off[i] as usize;
-                let j1 = j0 + 1;
-                let l0 = s.seq[j0].name.len();
-                let l1 = s.seq[j1].name.len();
-                if l0 >= 3
-                    && l0 == l1
-                    && s.seq[j0].name.as_bytes()[l0 - 1] != s.seq[j1].name.as_bytes()[l1 - 1]
-                    && s.seq[j0].name.as_bytes()[l0 - 2] == b'/'
-                {
-                    s.seq[j0].name = s.seq[j0].name[..l0 - 2].into();
-                    s.seq[j1].name = s.seq[j1].name[..l1 - 2].into();
-                }
-            }
-        }
-        let mut sb_len = 0i32;
-        let mut sb_off = 0usize;
-        for i in 0..s.n_frag as usize {
-            if sb_len >= opt.sb_len || i - sb_off >= opt.sb_seq as usize {
-                s.sb_off[s.n_sb as usize] = sb_off as i32;
-                s.sb_cnt[s.n_sb as usize] = (i - sb_off) as i32;
-                s.n_sb += 1;
-                sb_len = 0;
-                sb_off = i;
-            }
-            for j in 0..s.seg_cnt[i] as usize {
-                sb_len += s.seq[s.seg_off[i] as usize + j].l_seq as i32;
-            }
-        }
-        s.sb_off[s.n_sb as usize] = sb_off as i32;
-        s.sb_cnt[s.n_sb as usize] = (s.n_frag as usize - sb_off) as i32;
-        s.n_sb += 1;
-        Some(s)
-    } else if step == 1 {
-        let mut s = input?;
         if let Some(pool) = p.worker_pool {
             let view = SeBatchView {
                 opt: s.opt,
@@ -587,16 +639,16 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                 tbuf: s.tbuf.as_mut_ptr(),
                 len: s.tbuf.len(),
             };
-            pool.install(|| {
-                kt_for_parallel(
-                    opt.n_thread,
-                    |i, tid| {
-                        let b = unsafe { scratch.get(tid as usize) };
-                        let _ = worker_for_se_batch_collect_view(view, i, tid, b, Some(outputs));
-                    },
-                    s.n_sb as i64,
-                );
-            });
+            kt_for_rayon(
+                pool,
+                opt.n_thread,
+                |i, tid| unsafe {
+                    scratch.with(tid as usize, |b| {
+                        worker_for_se_batch_collect_view(view, i, tid, b, Some(outputs));
+                    });
+                },
+                s.n_sb as i64,
+            );
         } else {
             for i in 0..s.n_sb {
                 worker_for_se_batch(&mut s, i as i64, 0);
@@ -613,8 +665,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                 s.pes[1].lo = opt.pe_lo;
                 s.pes[1].hi = opt.pe_hi;
             } else {
-                mb_pestat(
-                    (),
+                pestat(
                     opt,
                     s.n_frag,
                     &s.seg_off,
@@ -622,6 +673,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                     &s.n_hit,
                     &s.hit,
                     &mut s.pes,
+                    &p.diag,
                 );
             }
             let _pair_t0 = if crate::stage_time::enabled() {
@@ -642,15 +694,12 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                     n_hit: s.n_hit.as_mut_ptr(),
                     hit: s.hit.as_mut_ptr(),
                 };
-                pool.install(|| {
-                    kt_for_parallel(
-                        opt.n_thread,
-                        |i, tid| {
-                            unsafe { outputs.pair_in_place(view, i as usize, tid) };
-                        },
-                        s.n_frag as i64,
-                    );
-                });
+                kt_for_rayon(
+                    pool,
+                    opt.n_thread,
+                    |i, tid| unsafe { outputs.pair_in_place(view, i as usize, tid) },
+                    s.n_frag as i64,
+                );
             } else {
                 for i in 0..s.n_frag {
                     worker_for_pe(&mut s, i as i64, 0);
@@ -663,9 +712,11 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                 );
             }
         }
-        Some(s)
+        Ok(Some(s))
     } else if step == 2 {
-        let mut s = input?;
+        let Some(mut s) = input else {
+            return Ok(None);
+        };
         let mut out = kstring_t::default();
         const OUTPUT_FLUSH_BYTES: usize = 1 << 20;
         const OUTPUT_RETAIN_BYTES: usize = 16 << 20;
@@ -709,7 +760,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                                     continue;
                                 }
                             }
-                            mb_format(
+                            mb_format_with_rg(
                                 (),
                                 &mut out,
                                 &p.idx.l2b,
@@ -721,6 +772,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                                 opt,
                                 (i - seg_st) as i32,
                                 mate_qlen,
+                                read_group,
                             );
                         }
                         if h.parent != h.id {
@@ -728,7 +780,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                         }
                     }
                 } else if (opt.flag & MB_F_NO_UNMAP) == 0 {
-                    mb_format(
+                    mb_format_with_rg(
                         (),
                         &mut out,
                         &p.idx.l2b,
@@ -740,6 +792,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
                         opt,
                         (i - seg_st) as i32,
                         mate_qlen,
+                        read_group,
                     );
                 }
             }
@@ -750,9 +803,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
             if p.output_writer.is_some() {
                 if out.l >= OUTPUT_FLUSH_BYTES {
                     if let Some(writer) = p.output_writer.as_mut() {
-                        if writer.write_all(&out.s[..out.l]).is_err() {
-                            p.output_error = true;
-                        }
+                        writer.write_all(&out.s[..out.l])?;
                     }
                     out.l = 0;
                     if out.s.capacity() > OUTPUT_RETAIN_BYTES {
@@ -766,9 +817,7 @@ pub fn worker_pipeline<'a, 'w, 'p>(
         }
         if out.l > 0 && p.output_writer.is_some() {
             if let Some(writer) = p.output_writer.as_mut() {
-                if writer.write_all(&out.s[..out.l]).is_err() {
-                    p.output_error = true;
-                }
+                writer.write_all(&out.s[..out.l])?;
             }
         }
         if let Some(t0) = _stage2 {
@@ -778,49 +827,58 @@ pub fn worker_pipeline<'a, 'w, 'p>(
             );
         }
         p.n_base += tot_len;
-        None
+        diagln!(
+            p.diag,
+            LEVEL_MESSAGE,
+            "[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences",
+            kom_realtime(),
+            kom_percent_cpu(),
+            tot_len,
+            s.n_seq
+        );
+        Ok(None)
     } else {
-        None
+        Ok(None)
     }
 }
 
 /// Original C static function `mb_open_bseqs` from `minibwa/map-main.c:230`.
 pub fn mb_open_bseqs(n: i32, fn_: &[&str]) -> Option<Vec<mb_bseq_file_t>> {
-    let mut fp = Vec::with_capacity(n.max(0) as usize);
-    for i in 0..n.max(0) as usize {
-        let name = c_str(fn_[i]);
-        let Some(f) = mb_bseq_open(Some(name)) else {
-            let reason = std::fs::File::open(name)
-                .err()
-                .and_then(|e| e.raw_os_error())
-                .map(c_strerror)
-                .unwrap_or_else(|| "Unknown error".to_string());
-            eprintln!("ERROR: failed to open file '{}': {}", name, reason);
-            return None;
-        };
-        fp.push(f);
+    let inputs = fn_.get(..n.max(0) as usize)?;
+    match open_bseqs(inputs) {
+        Ok(files) => Some(files),
+        Err(error) => {
+            eprintln!("{error}");
+            None
+        }
     }
-    Some(fp)
 }
 
-fn invalid_thread_count_fatal_like_c() -> ! {
-    #[cfg(unix)]
-    unsafe {
-        libc::strlen(std::ptr::null());
-        std::hint::unreachable_unchecked();
+fn open_bseqs_with_diag(inputs: &[&str], diag: &Diag) -> io::Result<Vec<mb_bseq_file_t>> {
+    let mut files = open_bseqs(inputs)?;
+    for file in &mut files {
+        file.diag = diag.clone();
     }
-    #[cfg(not(unix))]
-    panic!("invalid thread count reaches kt_pipeline like C");
+    Ok(files)
 }
 
-fn missing_kalloc_arg_fatal_like_c() -> ! {
-    #[cfg(unix)]
-    unsafe {
-        libc::strcmp(std::ptr::null(), b"yes\0".as_ptr().cast());
-        std::hint::unreachable_unchecked();
-    }
-    #[cfg(not(unix))]
-    panic!("bare --kalloc passes NULL to strcmp like C");
+fn open_bseqs(inputs: &[&str]) -> io::Result<Vec<mb_bseq_file_t>> {
+    inputs
+        .iter()
+        .map(|&name| {
+            let name = c_str(name);
+            try_mb_bseq_open(Some(name)).map_err(|error| {
+                let reason = error
+                    .raw_os_error()
+                    .map(c_strerror)
+                    .unwrap_or_else(|| error.to_string());
+                io::Error::new(
+                    error.kind(),
+                    format!("ERROR: failed to open file '{name}': {reason}"),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Original C global function `mb_map_file` from `minibwa/map-main.c:248`.
@@ -832,17 +890,54 @@ pub fn mb_map_file(
     fn_out: Option<&str>,
     hdr: Option<&str>,
 ) -> (i32, String) {
-    let worker_pool = if opt.n_thread > 1 {
-        Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(opt.n_thread as usize)
-                .build()
-                .expect("failed to build Rayon thread pool"),
-        )
-    } else {
-        None
+    map_file(
+        opt,
+        idx,
+        n,
+        fn_,
+        fn_out,
+        MappingHeader::from_text(hdr),
+        None,
+        &Diag::process(),
+    )
+}
+
+fn map_file(
+    opt: &mb_opt_t,
+    idx: &mb_idx_t,
+    n: i32,
+    fn_: &[&str],
+    fn_out: Option<&str>,
+    hdr: MappingHeader<'_>,
+    output_writer: Option<&mut dyn Write>,
+    diag: &Diag,
+) -> (i32, String) {
+    let worker_pool = match build_worker_pool(opt) {
+        Ok(pool) => pool,
+        Err(error) => return (-1, format!("ERROR: {error}\n")),
     };
-    mb_map_file_with_pool(opt, idx, n, fn_, fn_out, hdr, worker_pool.as_ref())
+    map_file_with_pool(
+        opt,
+        idx,
+        n,
+        fn_,
+        fn_out,
+        hdr,
+        worker_pool.as_ref(),
+        output_writer,
+        diag,
+    )
+}
+
+fn build_worker_pool(opt: &mb_opt_t) -> io::Result<Option<ThreadPool>> {
+    if opt.n_thread <= 1 {
+        return Ok(None);
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(opt.n_thread as usize)
+        .build()
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 pub fn mb_map_file_with_pool(
@@ -854,10 +949,37 @@ pub fn mb_map_file_with_pool(
     hdr: Option<&str>,
     worker_pool: Option<&ThreadPool>,
 ) -> (i32, String) {
+    map_file_with_pool(
+        opt,
+        idx,
+        n,
+        fn_,
+        fn_out,
+        MappingHeader::from_text(hdr),
+        worker_pool,
+        None,
+        &Diag::process(),
+    )
+}
+
+fn map_file_with_pool(
+    opt: &mb_opt_t,
+    idx: &mb_idx_t,
+    n: i32,
+    fn_: &[&str],
+    fn_out: Option<&str>,
+    hdr: MappingHeader<'_>,
+    worker_pool: Option<&ThreadPool>,
+    output_writer: Option<&mut dyn Write>,
+    diag: &Diag,
+) -> (i32, String) {
     if n < 1 {
         return (-1, String::new());
     }
-    let mut output_file = if let Some(name) = fn_out {
+    if opt.n_thread <= 0 {
+        return (-1, "ERROR: thread count must be positive\n".into());
+    }
+    let output_file = if let Some(name) = fn_out {
         let name = c_str(name);
         if name != "-" {
             match fs::File::create(name) {
@@ -870,203 +992,254 @@ pub fn mb_map_file_with_pool(
     } else {
         None
     };
-    let Some(fp) = mb_open_bseqs(n, fn_) else {
+    let Some(inputs) = fn_.get(..n as usize) else {
         return (-1, String::new());
     };
-    if opt.n_thread <= 0 {
-        invalid_thread_count_fatal_like_c();
+    let fp = match open_bseqs_with_diag(inputs, diag) {
+        Ok(fp) => fp,
+        Err(error) => {
+            diagln!(diag, LEVEL_ERROR, "{error}");
+            return (-1, String::new());
+        }
+    };
+    let result = match output_file {
+        Some(mut file) => {
+            run_map_pipeline(opt, idx, fp, hdr, worker_pool, Some(&mut file), diag)
+        }
+        None => run_map_pipeline(opt, idx, fp, hdr, worker_pool, output_writer, diag),
+    };
+    match result {
+        Ok(output) => (0, output),
+        Err(error) => (-1, format!("ERROR: {error}\n")),
     }
-    let writes_to_stdout = fn_out.is_none() || fn_out.is_some_and(|name| c_str_eq(name, "-"));
-    let output_writer: Option<&mut dyn Write> = if writes_to_stdout {
-        MAIN_MAP_OUTPUT_WRITER.with(|writer| {
-            // SAFETY: main_map_write installs this pointer only for the
-            // synchronous dynamic extent of its main_map call.
-            writer.borrow().map(|ptr| unsafe { &mut *ptr })
-        })
+}
+
+/// Map one or more FASTA or FASTQ inputs to a writer, returning filesystem, read,
+/// thread creation, and output errors. Supply a Rayon pool to reuse its threads.
+/// If the supplied SAM header has a single read group, its ID tags the records.
+pub fn try_mb_map_file_write(
+    opt: &mb_opt_t,
+    idx: &mb_idx_t,
+    inputs: &[&str],
+    writer: &mut dyn Write,
+    header: Option<&str>,
+    pool: Option<&ThreadPool>,
+) -> io::Result<()> {
+    if inputs.is_empty() || opt.n_thread <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mapping requires at least one input and a positive thread count",
+        ));
+    }
+    let diag = Diag::process();
+    let fp = open_bseqs_with_diag(inputs, &diag)?;
+    let own_pool = if pool.is_none() {
+        build_worker_pool(opt)?
     } else {
         None
     };
-    let run =
-        |fp: Vec<mb_bseq_file_t>, mut output_writer: Option<&mut dyn Write>| -> (i32, String) {
-            let header = hdr.unwrap_or("");
-            if let Some(writer) = output_writer.as_mut() {
-                if !header.is_empty() && writer.write_all(header.as_bytes()).is_err() {
-                    return (-1, String::new());
-                }
-            }
-            if worker_pool.is_some() {
-                return std::thread::scope(|scope| {
-                    let (read_tx, read_rx) = mpsc::sync_channel(2);
-                    let (map_tx, map_rx) = mpsc::sync_channel(2);
-                    scope.spawn(move || {
-                        let mut read_pl = pipeline_t {
-                            n_fp: n,
-                            n_threads: if opt.n_thread <= 2 { opt.n_thread } else { 3 },
-                            n_base: 0,
-                            n_seq: 0,
-                            mb_size: opt.mb_size,
-                            opt,
-                            fp,
-                            idx,
-                            worker_pool,
-                            output: String::new(),
-                            output_writer: None,
-                            output_error: false,
-                        };
-                        while let Some(s0) = worker_pipeline(&mut read_pl, 0, None) {
-                            let send_result = crate::stage_time::measure(
-                                crate::stage_time::Bucket::PipeReadSend,
-                                || read_tx.send(s0),
-                            );
-                            if send_result.is_err() {
-                                break;
-                            }
-                        }
-                        let fp = std::mem::take(&mut read_pl.fp);
-                        for f in fp {
-                            mb_bseq_close(Some(f));
-                        }
-                        crate::stage_time::flush_local();
-                    });
-                    scope.spawn(move || {
-                        let mut map_pl = pipeline_t {
-                            n_fp: n,
-                            n_threads: if opt.n_thread <= 2 { opt.n_thread } else { 3 },
-                            n_base: 0,
-                            n_seq: 0,
-                            mb_size: opt.mb_size,
-                            opt,
-                            fp: Vec::new(),
-                            idx,
-                            worker_pool,
-                            output: String::new(),
-                            output_writer: None,
-                            output_error: false,
-                        };
-                        loop {
-                            let recv_result = crate::stage_time::measure(
-                                crate::stage_time::Bucket::PipeMapRecv,
-                                || read_rx.recv(),
-                            );
-                            let Ok(s0) = recv_result else {
-                                break;
-                            };
-                            if let Some(s1) = worker_pipeline(&mut map_pl, 1, Some(s0)) {
-                                let mut s1 = s1;
-                                release_step_tbuf(&mut s1);
-                                let send_result = crate::stage_time::measure(
-                                    crate::stage_time::Bucket::PipeMapSend,
-                                    || map_tx.send(s1),
-                                );
-                                if send_result.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        crate::stage_time::flush_local();
-                    });
-                    let mut out_pl = pipeline_t {
-                        n_fp: n,
-                        n_threads: if opt.n_thread <= 2 { opt.n_thread } else { 3 },
-                        n_base: 0,
-                        n_seq: 0,
-                        mb_size: opt.mb_size,
-                        opt,
-                        fp: Vec::new(),
-                        idx,
-                        worker_pool,
-                        output: if output_writer.is_none() {
-                            header.to_string()
-                        } else {
-                            String::new()
-                        },
-                        output_writer,
-                        output_error: false,
-                    };
-                    loop {
-                        let recv_result = crate::stage_time::measure(
-                            crate::stage_time::Bucket::PipeOutRecv,
-                            || map_rx.recv(),
+    run_map_pipeline(
+        opt,
+        idx,
+        fp,
+        MappingHeader::from_text(header),
+        pool.or(own_pool.as_ref()),
+        Some(writer),
+        &diag,
+    )?;
+    Ok(())
+}
+
+/// Map owned batches from an in-process reader through the same pipeline as the CLI.
+///
+/// Return an empty batch at EOF. When paired-end mode is enabled, place mates
+/// next to each other, with matching read names, in the same batch. The mapper
+/// assigns read IDs in input order. It submits complete records through
+/// `Write::write_all`, preceded by the optional header. For finite inputs, reads can be prefetched
+/// on a scoped worker while the caller writes output. For live streams, set
+/// `prefetch` to false so a blocked reader cannot delay a writer error.
+pub fn try_mb_map_batches_write(
+    opt: &mb_opt_t,
+    idx: &mb_idx_t,
+    mut read_batch: impl FnMut() -> io::Result<Vec<mb_bseq1_t>> + Send,
+    writer: &mut dyn Write,
+    header: Option<&str>,
+    pool: Option<&ThreadPool>,
+    prefetch: bool,
+) -> io::Result<()> {
+    opt.validate_mapping_options()?;
+    let own_pool = if pool.is_none() {
+        build_worker_pool(opt)?
+    } else {
+        None
+    };
+    run_map_pipeline_with_source(
+        opt,
+        idx,
+        Vec::new(),
+        MappingHeader::from_text(header),
+        pool.or(own_pool.as_ref()),
+        Some(writer),
+        &Diag::process(),
+        Some(&mut read_batch),
+        prefetch,
+    )?;
+    Ok(())
+}
+
+fn run_map_pipeline(
+    opt: &mb_opt_t,
+    idx: &mb_idx_t,
+    fp: Vec<mb_bseq_file_t>,
+    header: MappingHeader<'_>,
+    worker_pool: Option<&ThreadPool>,
+    output_writer: Option<&mut dyn Write>,
+    diag: &Diag,
+) -> io::Result<String> {
+    let prefetch = fp.iter().all(|input| input.is_regular_file);
+    run_map_pipeline_with_source(
+        opt,
+        idx,
+        fp,
+        header,
+        worker_pool,
+        output_writer,
+        diag,
+        None,
+        prefetch,
+    )
+}
+
+fn run_map_pipeline_with_source(
+    opt: &mb_opt_t,
+    idx: &mb_idx_t,
+    fp: Vec<mb_bseq_file_t>,
+    header: MappingHeader<'_>,
+    worker_pool: Option<&ThreadPool>,
+    mut output_writer: Option<&mut dyn Write>,
+    diag: &Diag,
+    mut read_batch: Option<&mut BatchReader<'_>>,
+    prefetch: bool,
+) -> io::Result<String> {
+    opt.validate_mapping_options()?;
+    validate_mapping_index(idx)?;
+    let mut chaining;
+    let opt = if opt.flag & MB_F_NO_ALN != 0 {
+        chaining = opt.clone();
+        chaining.flag |= MB_F_NO_PAIRING | MB_F_PAF;
+        &chaining
+    } else {
+        opt
+    };
+    let n_fp = i32::try_from(fp.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many input files"))?;
+    let header_text = header.text.unwrap_or("");
+    if let Some(writer) = output_writer.as_mut() {
+        if !header_text.is_empty() {
+            writer.write_all(header_text.as_bytes())?;
+        }
+    }
+    let new_pipeline = |fp, output, output_writer| pipeline_t {
+        n_fp,
+        n_threads: opt.n_thread.min(3),
+        n_base: 0,
+        n_seq: 0,
+        mb_size: opt.mb_size,
+        opt,
+        fp,
+        idx,
+        worker_pool,
+        output,
+        output_writer,
+        diag: diag.clone(),
+    };
+    let output = if output_writer.is_none() {
+        header_text.to_string()
+    } else {
+        String::new()
+    };
+    // Keep I/O on the caller for streams, where read-ahead can block indefinitely,
+    // and inside the mapping pool, where a waiting caller could occupy its last worker.
+    let pipeline_threads =
+        worker_pool.is_some_and(|pool| pool.current_thread_index().is_none()) && prefetch;
+    let mut pl = if pipeline_threads {
+        std::thread::scope(|scope| {
+            let (read_tx, read_rx) = mpsc::sync_channel(2);
+            let (map_tx, map_rx) = mpsc::sync_channel(2);
+            let read_worker =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
+                    let mut read_pl = new_pipeline(fp, String::new(), None);
+                    while let Some(step) =
+                        read_mapping_step(&mut read_pl, read_batch.as_deref_mut())?
+                    {
+                        let result = crate::stage_time::measure(
+                            crate::stage_time::Bucket::PipeReadSend,
+                            || read_tx.send(step),
                         );
-                        let Ok(s1) = recv_result else {
-                            break;
-                        };
-                        worker_pipeline(&mut out_pl, 2, Some(s1));
-                        if out_pl.output_error {
+                        if result.is_err() {
                             break;
                         }
                     }
                     crate::stage_time::flush_local();
-                    if out_pl.output_error {
-                        (-1, String::new())
-                    } else if let Some(writer) = out_pl.output_writer.as_mut() {
-                        if writer.flush().is_err() {
-                            (-1, String::new())
-                        } else {
-                            (0, out_pl.output)
+                    Ok(())
+                })?;
+            let map_worker =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
+                    let mut map_pl = new_pipeline(Vec::new(), String::new(), None);
+                    while let Ok(step) =
+                        crate::stage_time::measure(crate::stage_time::Bucket::PipeMapRecv, || {
+                            read_rx.recv()
+                        })
+                    {
+                        if let Some(mut step) = worker_pipeline(&mut map_pl, 1, Some(step), None)? {
+                            release_step_tbuf(&mut step);
+                            let result = crate::stage_time::measure(
+                                crate::stage_time::Bucket::PipeMapSend,
+                                || map_tx.send(step),
+                            );
+                            if result.is_err() {
+                                break;
+                            }
                         }
-                    } else {
-                        (0, out_pl.output)
                     }
-                });
-            }
-            let mut pl = pipeline_t {
-                n_fp: n,
-                n_threads: if opt.n_thread <= 2 { opt.n_thread } else { 3 },
-                n_base: 0,
-                n_seq: 0,
-                mb_size: opt.mb_size,
-                opt,
-                fp,
-                idx,
-                worker_pool,
-                output: if output_writer.is_none() {
-                    header.to_string()
-                } else {
-                    String::new()
-                },
-                output_writer,
-                output_error: false,
+                    crate::stage_time::flush_local();
+                    Ok(())
+                })?;
+            let mut out_pl = new_pipeline(Vec::new(), output, output_writer);
+            let output_result = (|| -> io::Result<()> {
+                while let Ok(step) =
+                    crate::stage_time::measure(crate::stage_time::Bucket::PipeOutRecv, || {
+                        map_rx.recv()
+                    })
+                {
+                    worker_pipeline(&mut out_pl, 2, Some(step), header.read_group)?;
+                }
+                Ok(())
+            })();
+            // Disconnect downstream before waiting for a worker blocked on send.
+            drop(map_rx);
+            let mapping_result = map_worker.join();
+            let reading_result = read_worker.join();
+            crate::stage_time::flush_local();
+            output_result?;
+            mapping_result.map_err(|_| io::Error::other("mapping thread panicked"))??;
+            reading_result.map_err(|_| io::Error::other("input thread panicked"))??;
+            Ok::<_, io::Error>(out_pl)
+        })?
+    } else {
+        let mut pl = new_pipeline(fp, output, output_writer);
+        while let Some(step) = read_mapping_step(&mut pl, read_batch.as_deref_mut())? {
+            let Some(step) = worker_pipeline(&mut pl, 1, Some(step), None)? else {
+                break;
             };
-            while let Some(s0) = worker_pipeline(&mut pl, 0, None) {
-                let Some(s1) = worker_pipeline(&mut pl, 1, Some(s0)) else {
-                    break;
-                };
-                worker_pipeline(&mut pl, 2, Some(s1));
-                if pl.output_error {
-                    break;
-                }
-            }
-            let fp = std::mem::take(&mut pl.fp);
-            for f in fp {
-                mb_bseq_close(Some(f));
-            }
-            if pl.output_error {
-                (-1, String::new())
-            } else if let Some(writer) = pl.output_writer.as_mut() {
-                if writer.flush().is_err() {
-                    (-1, String::new())
-                } else {
-                    (0, pl.output)
-                }
-            } else {
-                (0, pl.output)
-            }
-        };
-    if let Some(writer) = output_writer {
-        return run(fp, Some(writer));
-    }
-    if let Some(fp_out) = output_file.as_mut() {
-        let (ret, _) = run(fp, Some(fp_out));
-        if ret != 0 {
-            return (ret, String::new());
+            worker_pipeline(&mut pl, 2, Some(step), header.read_group)?;
         }
-        if fp_out.flush().is_err() {
-            return (-1, String::new());
-        }
-        return (0, String::new());
+        pl
+    };
+    if let Some(writer) = pl.output_writer.as_mut() {
+        writer.flush()?;
     }
-    run(fp, None)
+    Ok(pl.output)
 }
 
 fn mb_insert_hdr(str_: &str) -> String {
@@ -1082,14 +1255,8 @@ fn mb_insert_hdr(str_: &str) -> String {
     let Ok(fp) = fs::File::open(str_) else {
         return String::new();
     };
-    let mut buffered = BufReader::new(fp);
-    let is_gzip = buffered
-        .fill_buf()
-        .is_ok_and(|buf| buf.starts_with(&[0x1f, 0x8b]));
-    let mut reader: Box<dyn BufRead> = if is_gzip {
-        Box::new(BufReader::new(MultiGzDecoder::new(buffered)))
-    } else {
-        Box::new(buffered)
+    let Ok(mut reader) = open_maybe_gzip(fp, DEFAULT_INPUT_BUFFER) else {
+        return String::new();
     };
     let mut out = String::new();
     let mut line = Vec::new();
@@ -1279,18 +1446,19 @@ fn c_atof_f32(s: &str) -> f32 {
 
 fn set_ins_size(opt: &mut mb_opt_t, arg: &str) {
     let fields = c_str(arg).split(',').collect::<Vec<_>>();
-    opt.pe_avg = fields.first().map_or(0, |x| c_atof_f32(x).round() as i32);
-    opt.pe_std = fields
+    opt.pe_avg = fields.first().map_or(0, |x| (kom_atof(x) + 0.499) as i32);
+    let std = fields
         .get(1)
-        .map_or((opt.pe_avg as f32 * 0.1).round() as i32, |x| {
-            c_atof_f32(x).round() as i32
-        });
-    opt.pe_hi = fields
-        .get(2)
-        .map_or(opt.pe_avg + opt.pe_std * 4, |x| c_atoi_i32(x));
-    opt.pe_lo = fields
-        .get(3)
-        .map_or(opt.pe_avg - opt.pe_std * 4, |x| c_atoi_i32(x));
+        .map_or_else(|| opt.pe_avg as f64 * 0.1, |x| kom_atof(x));
+    opt.pe_std = (std + 0.499) as i32;
+    opt.pe_hi = fields.get(2).map_or_else(
+        || opt.pe_avg.saturating_add(opt.pe_std.saturating_mul(4)),
+        |x| c_atoi_i32(x),
+    );
+    opt.pe_lo = fields.get(3).map_or_else(
+        || opt.pe_avg.saturating_sub(opt.pe_std.saturating_mul(4)),
+        |x| c_atoi_i32(x),
+    );
     if opt.pe_lo < 1 {
         opt.pe_lo = 1;
     }
@@ -1299,6 +1467,14 @@ fn set_ins_size(opt: &mut mb_opt_t, arg: &str) {
 
 /// Original C global function `main_map` from `minibwa/map-main.c:351`.
 pub fn main_map(argv: &[String]) -> (i32, String) {
+    main_map_impl(argv, None, &Diag::process())
+}
+
+fn main_map_impl(
+    argv: &[String],
+    output_writer: Option<&mut dyn Write>,
+    diag: &Diag,
+) -> (i32, String) {
     let opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:t:K:N:PyYR:H:aul:w:W:g:5s:fI:";
     let long_options = [
         ko_longopt_t {
@@ -1541,16 +1717,18 @@ pub fn main_map(argv: &[String]) -> (i32, String) {
                 mo.flag |= MB_F_WRITE_MD;
             } else {
                 mo.flag |= MB_F_WRITE_CS;
-                eprintln!(
-                        "[WARNING]\u{1b}[1;31m -b only takes 'cs', 'ds' or 'MD'. Invalid values are assumed to be 'cs'.\u{1b}[0m"
-                    );
+                diagln!(
+                    diag,
+                    LEVEL_WARNING,
+                    "[WARNING]\u{1b}[1;31m -b only takes 'cs', 'ds' or 'MD'. Invalid values are assumed to be 'cs'.\u{1b}[0m"
+                );
             }
         } else if c == 301 {
             if o.arg.is_none() {
-                missing_kalloc_arg_fatal_like_c();
+                return (1, "ERROR: --kalloc requires 'yes' or 'no'\n".into());
             }
             if let Some(warning) = yes_or_no(&mut mo, MB_F_NO_KALLOC, "kalloc", arg, 0) {
-                eprint!("{warning}");
+                diag.emit(LEVEL_ALWAYS, format_args!("{warning}"));
             }
         } else if c == 302 {
             mo.out_n = kom_parse_num(arg).0 as i32;
@@ -1560,17 +1738,17 @@ pub fn main_map(argv: &[String]) -> (i32, String) {
             mo.flag |= MB_F_EQX;
         } else if c == 306 {
             if let Some(warning) = yes_or_no(&mut mo, MB_F_PE, "pe", arg, 1) {
-                eprint!("{warning}");
+                diag.emit(LEVEL_ALWAYS, format_args!("{warning}"));
             }
         } else if c == 307 {
             if o.arg.is_none() {
                 mo.flag |= MB_F_LONG;
             } else if let Some(warning) = yes_or_no(&mut mo, MB_F_LONG, "long", arg, 1) {
-                eprint!("{warning}");
+                diag.emit(LEVEL_ALWAYS, format_args!("{warning}"));
             }
         } else if c == 308 {
             if let Some(warning) = yes_or_no(&mut mo, MB_F_ADAP, "adap", arg, 1) {
-                eprint!("{warning}");
+                diag.emit(LEVEL_ALWAYS, format_args!("{warning}"));
             }
         } else if c == 309 {
             mo.flag |= MB_F_NO_ALN;
@@ -1622,9 +1800,14 @@ pub fn main_map(argv: &[String]) -> (i32, String) {
         mb_idx_load(&args[o.ind as usize], is_meth)
     };
     let Some(idx) = idx else {
-        kom_panic("main_map", "failed to load the index.");
+        return (
+            1,
+            format!("ERROR: failed to load index '{}'\n", args[o.ind as usize]),
+        );
     };
-    eprintln!(
+    diagln!(
+        diag,
+        LEVEL_MESSAGE,
         "[M::main_map::{:.3}*{:.2}] index loaded",
         kom_realtime(),
         kom_percent_cpu()
@@ -1633,38 +1816,49 @@ pub fn main_map(argv: &[String]) -> (i32, String) {
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let hdr_text = if (mo.flag & MB_F_PAF) == 0 {
+    let (hdr_text, read_group) = if (mo.flag & MB_F_PAF) == 0 {
         let mut hdr = kstring_t::default();
         let argv_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-        if mb_fmt_sam_hdr(
+        let read_group = match mb_fmt_sam_hdr_with_rg(
             &mut hdr,
             Some(&idx.l2b),
             rg_line.as_deref(),
             Some(MB_VERSION),
             &argv_refs,
-        ) < 0
-        {
-            return (1, String::new());
-        }
+        ) {
+            Ok(read_group) => read_group,
+            Err(error) => {
+                diagln!(diag, LEVEL_ERROR, "{error}");
+                return (1, String::new());
+            }
+        };
         if !hdr_ins.is_empty() {
             hdr.s.truncate(hdr.l);
             hdr.s.extend_from_slice(hdr_ins.as_bytes());
             hdr.l = hdr.s.len();
             hdr.m = hdr.s.len();
         }
-        Some(String::from_utf8_lossy(&hdr.s[..hdr.l]).into_owned())
+        (Some(String::from_utf8_lossy(&hdr.s[..hdr.l]).into_owned()), read_group)
     } else {
-        None
+        (None, None)
     };
     let writes_to_stdout = fn_out.as_deref().is_none_or(|name| c_str_eq(name, "-"));
-    let (_ret, body) = mb_map_file(
+    let (status, body) = map_file(
         &mo,
         &idx,
         inputs.len() as i32,
         &inputs,
         fn_out.as_deref(),
-        hdr_text.as_deref(),
+        MappingHeader {
+            text: hdr_text.as_deref(),
+            read_group: read_group.as_deref(),
+        },
+        output_writer,
+        diag,
     );
+    if status < 0 && !body.is_empty() {
+        return (1, body);
+    }
     (
         0,
         if writes_to_stdout {
@@ -1764,6 +1958,14 @@ pub fn usage_mem(to_stdout: bool, opt: &mb_opt_t) -> (i32, String) {
 }
 
 pub fn main_mem(argv: &[String]) -> (i32, String) {
+    main_mem_impl(argv, None, &Diag::process())
+}
+
+fn main_mem_impl(
+    argv: &[String],
+    output_writer: Option<&mut dyn Write>,
+    diag: &Diag,
+) -> (i32, String) {
     let opt_str = "t:k:w:d:r:y:c:D:W:m:SPA:B:O:E:L:U:x:pR:H:o:j5qK:v:T:h:z:aCVYMuI:";
     let argc = argv.len() as i32;
     let mut args = argv.to_vec();
@@ -1818,6 +2020,7 @@ pub fn main_mem(argv: &[String]) -> (i32, String) {
         } else if c == '5' as i32 {
             mo.flag |= MB_F_PRIMARY5;
         } else if c == 'v' as i32 {
+            diag.set_verbose(kom_atoi(arg));
         } else if c == 'T' as i32 {
             mo.min_dp_max = c_atoi_i32(arg);
         } else if c == 'C' as i32 {
@@ -1837,25 +2040,33 @@ pub fn main_mem(argv: &[String]) -> (i32, String) {
     }
 
     let Some(idx) = mb_idx_load(&args[o.ind as usize], ((mo.flag & MB_F_METH) != 0) as i32) else {
-        kom_panic("main_mem", "failed to load the index.");
+        return (
+            1,
+            format!("ERROR: failed to load index '{}'\n", args[o.ind as usize]),
+        );
     };
-    eprintln!(
+    diagln!(
+        diag,
+        LEVEL_MESSAGE,
         "[M::main_mem::{:.3}*{:.2}] index loaded",
         kom_realtime(),
         kom_percent_cpu()
     );
     let mut hdr = kstring_t::default();
     let argv_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-    if mb_fmt_sam_hdr(
+    let read_group = match mb_fmt_sam_hdr_with_rg(
         &mut hdr,
         Some(&idx.l2b),
         rg_line.as_deref(),
         Some(MB_VERSION),
         &argv_refs,
-    ) < 0
-    {
-        return (1, String::new());
-    }
+    ) {
+        Ok(read_group) => read_group,
+        Err(error) => {
+            diagln!(diag, LEVEL_ERROR, "{error}");
+            return (1, String::new());
+        }
+    };
     if !hdr_ins.is_empty() {
         hdr.s.truncate(hdr.l);
         hdr.s.extend_from_slice(hdr_ins.as_bytes());
@@ -1868,14 +2079,22 @@ pub fn main_mem(argv: &[String]) -> (i32, String) {
         .collect::<Vec<_>>();
     let hdr_text = String::from_utf8_lossy(&hdr.s[..hdr.l]).into_owned();
     let writes_to_stdout = fn_out.as_deref().is_none_or(|name| c_str_eq(name, "-"));
-    let (_ret, body) = mb_map_file(
+    let (status, body) = map_file(
         &mo,
         &idx,
         inputs.len() as i32,
         &inputs,
         fn_out.as_deref(),
-        Some(&hdr_text),
+        MappingHeader {
+            text: Some(&hdr_text),
+            read_group: read_group.as_deref(),
+        },
+        output_writer,
+        diag,
     );
+    if status < 0 && !body.is_empty() {
+        return (1, body);
+    }
     (
         0,
         if writes_to_stdout {
@@ -1887,30 +2106,29 @@ pub fn main_mem(argv: &[String]) -> (i32, String) {
 }
 
 pub fn main_map_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
-    MAIN_MAP_OUTPUT_WRITER.with(|writer| {
-        // SAFETY: the pointer is restored before main_map_write returns,
-        // and main_map only borrows it synchronously through the
-        // thread-local slot.
-        let output_writer = unsafe {
-            std::mem::transmute::<&mut dyn Write, *mut (dyn Write + 'static)>(output_writer)
-        };
-        let old = writer.replace(Some(output_writer));
-        let ret = main_map(argv);
-        writer.replace(old);
-        ret
-    })
+    main_map_impl(argv, Some(output_writer), &Diag::process())
 }
 
 pub fn main_mem_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
-    MAIN_MAP_OUTPUT_WRITER.with(|writer| {
-        let output_writer = unsafe {
-            std::mem::transmute::<&mut dyn Write, *mut (dyn Write + 'static)>(output_writer)
-        };
-        let old = writer.replace(Some(output_writer));
-        let ret = main_mem(argv);
-        writer.replace(old);
-        ret
-    })
+    main_mem_impl(argv, Some(output_writer), &Diag::process())
+}
+
+/// `map` with diagnostics written through `diag`.
+pub(crate) fn main_map_write_diag(
+    argv: &[String],
+    output_writer: &mut dyn Write,
+    diag: &Diag,
+) -> (i32, String) {
+    main_map_impl(argv, Some(output_writer), diag)
+}
+
+/// `mem` with diagnostics written through `diag`. `-v` sets its verbosity.
+pub(crate) fn main_mem_write_diag(
+    argv: &[String],
+    output_writer: &mut dyn Write,
+    diag: &Diag,
+) -> (i32, String) {
+    main_mem_impl(argv, Some(output_writer), diag)
 }
 
 #[cfg(test)]
@@ -1918,6 +2136,293 @@ mod tests {
     use super::*;
     use crate::map_algo::mb_idx_load;
     use crate::options::{mb_opt_init, MB_F_NO_ALN};
+
+    #[test]
+    fn in_memory_batches_match_file_mapping_for_paired_reads() {
+        let paths = [
+            "minibwa/test/chrM-read_1.fa.gz",
+            "minibwa/test/chrM-read_2.fa.gz",
+        ];
+        let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        opt.n_thread = 2;
+        opt.mb_size = 100_000;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let mut expected = Vec::new();
+        try_mb_map_file_write(&opt, &idx, &paths, &mut expected, None, Some(&pool)).unwrap();
+        let mut reads = open_bseqs(&paths).unwrap();
+        let mut actual = Vec::new();
+        try_mb_map_batches_write(
+            &opt,
+            &idx,
+            || try_mb_bseq_read_frag(&mut reads, opt.mb_size, 1, 0),
+            &mut actual,
+            None,
+            Some(&pool),
+            true,
+        )
+        .unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn in_memory_batches_reject_inconsistent_read_lengths() {
+        let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        let error = try_mb_map_batches_write(
+            &opt,
+            &idx,
+            || {
+                Ok(vec![mb_bseq1_t {
+                    l_seq: 10,
+                    seq: "AC".into(),
+                    ..Default::default()
+                }])
+            },
+            &mut Vec::new(),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn streaming_map_can_run_inside_the_supplied_pool() {
+        let (send, receive) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+            let mut opt = mb_opt_t::default();
+            mb_opt_init(&mut opt);
+            opt.n_thread = 4;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let result = pool.install(|| {
+                let mut output = Vec::new();
+                try_mb_map_file_write(
+                    &opt,
+                    &idx,
+                    &["minibwa/test/chrM-read_1.fa.gz"],
+                    &mut output,
+                    None,
+                    Some(&pool),
+                )?;
+                Ok::<_, io::Error>(output)
+            });
+            send.send(result).unwrap();
+        });
+        let output = receive
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("mapping inside the supplied Rayon pool did not return")
+            .unwrap();
+        caller.join().unwrap();
+        assert!(output.starts_with(b"A00744:46:HV3C3DSXX:2:2452:16161:4210\t"));
+    }
+
+    #[test]
+    fn sam_read_groups_are_scoped_to_each_mapping_call() {
+        struct PausedWriter {
+            output: Vec<u8>,
+            header_ready: mpsc::Sender<()>,
+            resume: Option<mpsc::Receiver<()>>,
+        }
+
+        impl Write for PausedWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.output.extend_from_slice(bytes);
+                if let Some(resume) = self.resume.take() {
+                    self.header_ready.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn args(group: Option<&str>) -> Vec<String> {
+            let mut args = vec!["map", "-t1"];
+            if let Some(group) = group {
+                args.extend(["-R", group]);
+            }
+            args.extend(["minibwa/chrM-human", "minibwa/test/chrM-read_1.fa.gz"]);
+            args.into_iter().map(str::to_owned).collect()
+        }
+
+        std::thread::scope(|scope| {
+            let (header_ready, ready) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let first = scope.spawn(move || {
+                let mut writer = PausedWriter {
+                    output: Vec::new(),
+                    header_ready,
+                    resume: Some(wait),
+                };
+                let (status, error) =
+                    main_map_write(&args(Some("@RG\\tID:first")), &mut writer);
+                assert_eq!(status, 0, "{error}");
+                String::from_utf8(writer.output).unwrap()
+            });
+            ready.recv().unwrap();
+            let (status, second) = main_map(&args(Some("@RG\\tID:second")));
+            resume.send(()).unwrap();
+            let first = first.join().unwrap();
+            assert_eq!(status, 0);
+            assert!(first.contains("\tRG:Z:first"));
+            assert!(!first.contains("\tRG:Z:second"));
+            assert!(second.contains("\tRG:Z:second"));
+            assert!(!second.contains("\tRG:Z:first"));
+        });
+
+        let (status, out) = main_map(&args(None));
+        assert_eq!(status, 0);
+        assert!(!out.lines().any(|line| line.starts_with("@RG\t")));
+        assert!(!out.contains("\tRG:Z:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_map_returns_writer_error_while_input_pipe_is_open() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+        struct FailedWriter(mpsc::Sender<()>);
+
+        impl Write for FailedWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.send(()).unwrap();
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fifo = std::env::temp_dir().join(format!(
+            "minibwa_rs_streaming_{}.fifo",
+            std::process::id()
+        ));
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        opt.n_thread = 2;
+        opt.mb_size = 40;
+        opt.max_mb_size = 40;
+        opt.flag = (opt.flag & !MB_F_PE) | MB_F_NO_ALN;
+
+        let (attempted, attempt) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let worker_fifo = fifo.clone();
+        let worker = std::thread::spawn(move || {
+            let mut writer = FailedWriter(attempted);
+            let error = try_mb_map_file_write(
+                &opt,
+                &idx,
+                &[worker_fifo.to_str().unwrap()],
+                &mut writer,
+                None,
+                None,
+            );
+            finished.send(error).unwrap();
+        });
+        let mut input = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        input
+            .write_all(b">first\nGATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCATTTGGTATTTTCGTCTGGGGGGTATGCACGCGATAGCATTGCGAGACGCT\n>next\n")
+            .unwrap();
+        let write_attempt = attempt.recv_timeout(Duration::from_secs(10));
+        let result_before_eof = result.recv_timeout(Duration::from_secs(2));
+        drop(input);
+        worker.join().unwrap();
+        fs::remove_file(fifo).unwrap();
+        write_attempt.unwrap();
+        let error = result_before_eof.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn streaming_map_returns_parallel_writer_errors() {
+        struct FailedWriter;
+
+        impl Write for FailedWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        opt.n_thread = 2;
+        opt.mb_size = 100;
+        opt.max_mb_size = 100;
+        opt.flag |= MB_F_NO_ALN;
+        let reads = ["minibwa/test/chrM-read_1.fa.gz"];
+        let error =
+            try_mb_map_file_write(&opt, &idx, &reads, &mut FailedWriter, None, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "write failed");
+    }
+
+    #[test]
+    fn map_writer_is_not_retained_after_unwinding() {
+        struct PanickingWriter;
+
+        impl Write for PanickingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("test writer panicked");
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let args = [
+            "map",
+            "-t1",
+            "minibwa/chrM-human",
+            "minibwa/test/chrM-read_1.fa.gz",
+        ]
+        .map(String::from);
+        let mut writer = PanickingWriter;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            main_map_write(&args, &mut writer);
+        }));
+        assert!(result.is_err());
+        let (status, out) = main_map(&args);
+        assert_eq!(status, 0);
+        assert!(out.starts_with("@HD\t"));
+    }
+
+    #[test]
+    fn insert_size_uses_upstream_rounding() {
+        let mut opt = mb_opt_t::default();
+        set_ins_size(&mut opt, "400.5,35.5");
+        assert_eq!(
+            (opt.pe_avg, opt.pe_std, opt.pe_lo, opt.pe_hi),
+            (400, 35, 260, 540)
+        );
+        set_ins_size(&mut opt, "405");
+        assert_eq!((opt.pe_avg, opt.pe_std), (405, 40));
+    }
 
     #[test]
     fn usage_formats_map_defaults() {

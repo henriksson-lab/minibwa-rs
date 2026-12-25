@@ -1,3 +1,4 @@
+use crate::diag::{Diag, LEVEL_MESSAGE};
 use std::io::{self, BufWriter, Write};
 
 fn write_to<W: Write>(writer: &mut W, text: &str) -> io::Result<()> {
@@ -35,12 +36,31 @@ fn write_command_result<W: Write, E: Write>(
 /// `argv` must include the executable name at `argv[0]`, matching
 /// `std::env::args()`. The returned integer is the process status a binary
 /// wrapper should pass to `std::process::exit`.
+///
+/// Mapping diagnostics, including messages from worker threads, are collected
+/// and written to `stderr` in order when the command finishes. Debug dumps
+/// enabled with `--dbg` and stage timing still go to the process stderr.
 pub fn run_with_writers<W: Write, E: Write>(
     argv: &[String],
     stdout: &mut W,
     stderr: &mut E,
 ) -> io::Result<i32> {
+    run_with_diag(argv, stdout, stderr, &Diag::buffered())
+}
+
+fn run_with_diag<W: Write, E: Write>(
+    argv: &[String],
+    stdout: &mut W,
+    stderr: &mut E,
+    diag: &Diag,
+) -> io::Result<i32> {
     let argc = argv.len();
+    if argc == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "argv must include the executable name",
+        ));
+    }
     let _ = crate::kommon::kom_realtime();
     crate::stage_time::init_from_env();
 
@@ -52,8 +72,10 @@ pub fn run_with_writers<W: Write, E: Write>(
         ret
     } else if c_str_eq(&argv[1], "map") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, out) = crate::map_main::main_map_write(&argv[1..], &mut buffered_stdout);
+        let (ret, out) =
+            crate::map_main::main_map_write_diag(&argv[1..], &mut buffered_stdout, diag);
         buffered_stdout.flush()?;
+        stderr.write_all(&diag.take_buffered())?;
         if !out.is_empty() && (ret == 0 || out.starts_with("@HD\t")) {
             write_to(buffered_stdout.get_mut(), &out)?;
         } else if !out.is_empty() {
@@ -64,8 +86,10 @@ pub fn run_with_writers<W: Write, E: Write>(
         0
     } else if c_str_eq(&argv[1], "mem") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, out) = crate::map_main::main_mem_write(&argv[1..], &mut buffered_stdout);
+        let (ret, out) =
+            crate::map_main::main_mem_write_diag(&argv[1..], &mut buffered_stdout, diag);
         buffered_stdout.flush()?;
+        stderr.write_all(&diag.take_buffered())?;
         if !out.is_empty() && (ret == 0 || out.starts_with("@HD\t")) {
             write_to(buffered_stdout.get_mut(), &out)?;
         } else if !out.is_empty() {
@@ -129,17 +153,26 @@ pub fn run_with_writers<W: Write, E: Write>(
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "bench") {
-        let (_ret, out, err) = crate::main::main_bench(&argv[1..]);
-        write_to(stdout, &out)?;
+        let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
+        let (ret, out, err) = crate::main::main_bench_write(&argv[1..], &mut buffered_stdout)?;
+        write_to(&mut buffered_stdout, &out)?;
+        buffered_stdout.flush()?;
         write_to(stderr, &err)?;
-        command_ret = Some(_ret);
+        command_ret = Some(ret);
         0
     } else {
         writeln!(stderr, "ERROR: unknown command '{}'", c_str(&argv[1]))?;
         1
     };
 
-    if argc > 2 && command_ret == Some(0) && !skip_main_footer {
+    stderr.write_all(&diag.take_buffered())?;
+    if let Some(error) = diag.take_error() {
+        return Err(io::Error::new(
+            error.kind(),
+            format!("failed to write diagnostics: {error}"),
+        ));
+    }
+    if argc > 2 && command_ret == Some(0) && !skip_main_footer && diag.enabled(LEVEL_MESSAGE) {
         writeln!(stderr, "[M::main] Version: {}", crate::main::MB_VERSION)?;
         write!(stderr, "[M::main] CMD:")?;
         for arg in argv {
@@ -158,18 +191,52 @@ pub fn run_with_writers<W: Write, E: Write>(
     Ok(command_ret.unwrap_or(status))
 }
 
-/// Run the minibwa-compatible command-line dispatcher using `std::env::args`.
+fn decode_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<Vec<String>> {
+    args.into_iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("command-line argument {index} is not valid UTF-8"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Run the minibwa-compatible command-line dispatcher with the process arguments.
 pub fn run_from_env() -> i32 {
-    let argv = std::env::args().collect::<Vec<_>>();
+    let argv = match decode_args(std::env::args_os()) {
+        Ok(argv) => argv,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "ERROR: {error}");
+            return 1;
+        }
+    };
     let stdout = io::stdout();
-    let stderr = io::stderr();
     let mut stdout = stdout.lock();
-    let mut stderr = stderr.lock();
-    match run_with_writers(&argv, &mut stdout, &mut stderr) {
+    // Mapping workers can write diagnostics to process stderr during dispatch.
+    let mut stderr = io::stderr();
+    match run_with_diag(&argv, &mut stdout, &mut stderr, &Diag::process()) {
         Ok(status) => status,
         Err(err) => {
-            let _ = writeln!(io::stderr().lock(), "ERROR: {err}");
+            let _ = writeln!(stderr, "ERROR: {err}");
             1
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    #[test]
+    fn non_utf8_argument_returns_invalid_input() {
+        let error =
+            decode_args([OsString::from("minibwa"), OsString::from_vec(vec![0xff])]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("argument 1"));
     }
 }

@@ -105,10 +105,13 @@ pub fn mb_log2(x: f32) -> f32 {
     log_2
 }
 
+// Leave space for the logarithmic term and for subtracting the penalty.
+const MAX_LINEAR_GAP_PENALTY: f32 = (1u64 << 62) as f32;
+
 #[inline(always)]
-fn penalty_to_i64(x: f32) -> i64 {
+unsafe fn penalty_to_i64_unchecked(x: f32) -> i64 {
     debug_assert!(x.is_finite());
-    debug_assert!(x >= i64::MIN as f32 && x <= i64::MAX as f32);
+    debug_assert!(x >= i64::MIN as f32 && x < i64::MAX as f32);
     unsafe { x.to_int_unchecked::<i64>() }
 }
 
@@ -317,14 +320,14 @@ pub fn comput_sc(
     chn_pen_gap: f32,
 ) -> i32 {
     let dq = (ai.qpos - aj.qpos) as i64;
-    if dq <= 0 || dq > (max_dist_y + ai.len) as i64 {
+    if dq <= 0 || dq > (i64::from(max_dist_y) + i64::from(ai.len)) {
         return i32::MIN;
     }
     if ai.sid != aj.sid {
         return i32::MIN;
     }
     let dr = ai.tpos - aj.tpos;
-    if dr <= 0 || dq > (max_dist_x + ai.len) as i64 {
+    if dr <= 0 || dq > (i64::from(max_dist_x) + i64::from(ai.len)) {
         return i32::MIN;
     }
     let dd = if dr > dq { dr - dq } else { dq - dr };
@@ -344,11 +347,17 @@ pub fn comput_sc(
         } else {
             0.0
         };
-        sc -= penalty_to_i64(lin_pen + 0.5 * log_pen);
+        if !lin_pen.is_finite() || lin_pen.abs() > MAX_LINEAR_GAP_PENALTY {
+            return i32::MIN;
+        }
+        sc -= (lin_pen + 0.5 * log_pen) as i64;
     }
     sc as i32
 }
 
+/// Chain the first `n` anchors. An invalid anchor count or unrepresentable
+/// gap penalty produces no chains.
+///
 /// Original C global function `mb_lchain_dp` from `minibwa/lchain.c:163`.
 pub fn mb_lchain_dp(
     km: (),
@@ -367,7 +376,14 @@ pub fn mb_lchain_dp(
 ) -> Vec<mb_anchor_t> {
     _u.clear();
     *n_u_ = 0;
-    if n == 0 || a.is_empty() {
+    let Ok(n_usize) = usize::try_from(n) else {
+        return Vec::new();
+    };
+    if n_usize == 0 || n_usize > a.len() {
+        return Vec::new();
+    }
+    let max_linear_penalty = chn_pen_gap.abs() * bw.max(1) as f32;
+    if !max_linear_penalty.is_finite() || max_linear_penalty > MAX_LINEAR_GAP_PENALTY {
         return Vec::new();
     }
     if max_dist_x < bw {
@@ -376,7 +392,6 @@ pub fn mb_lchain_dp(
     if max_dist_y < bw {
         max_dist_y = bw;
     }
-    let n_usize = n as usize;
     let mut v = vec![0i32; n_usize];
     let mut p = vec![0i64; n_usize];
     let mut f = vec![0i32; n_usize];
@@ -400,14 +415,14 @@ pub fn mb_lchain_dp(
         while j >= 0 && j >= i - max_iter as i64 {
             let j_usize = j as usize;
             let aj = unsafe { *a_ptr.add(j_usize) };
-            if ai.tpos - aj.tpos >= (max_dist_x + ai.len) as i64 {
+            if ai.tpos - aj.tpos >= (i64::from(max_dist_x) + i64::from(ai.len)) {
                 break;
             }
             let mut sc = i32::MIN;
             let dq = (ai.qpos - aj.qpos) as i64;
-            if dq > 0 && dq <= (max_dist_y + ai.len) as i64 && ai.sid == aj.sid {
+            if dq > 0 && dq <= (i64::from(max_dist_y) + i64::from(ai.len)) && ai.sid == aj.sid {
                 let dr = ai.tpos - aj.tpos;
-                if dr > 0 && dq <= (max_dist_x + ai.len) as i64 {
+                if dr > 0 && dq <= (i64::from(max_dist_x) + i64::from(ai.len)) {
                     let dd = if dr > dq { dr - dq } else { dq - dr };
                     if dd <= bw as i64 {
                         let dg = if dr < dq { dr } else { dq };
@@ -423,7 +438,9 @@ pub fn mb_lchain_dp(
                             } else {
                                 0.0
                             };
-                            sc0 -= penalty_to_i64(lin_pen + 0.5 * log_pen);
+                            // SAFETY: dd is bounded by bw and the linear
+                            // penalty was checked above, with room for log_pen.
+                            sc0 -= unsafe { penalty_to_i64_unchecked(lin_pen + 0.5 * log_pen) };
                         }
                         sc = sc0 as i32;
                     }
@@ -455,7 +472,7 @@ pub fn mb_lchain_dp(
         let end_j = j;
         if max_ii < 0
             || ai.tpos - unsafe { (*a_ptr.add(max_ii as usize)).tpos }
-                > (max_dist_x + ai.len) as i64
+                > (i64::from(max_dist_x) + i64::from(ai.len))
         {
             let mut max = i32::MIN;
             max_ii = -1;
@@ -473,9 +490,9 @@ pub fn mb_lchain_dp(
             let aj = unsafe { *a_ptr.add(max_ii as usize) };
             let mut tmp = i32::MIN;
             let dq = (ai.qpos - aj.qpos) as i64;
-            if dq > 0 && dq <= (max_dist_y + ai.len) as i64 && ai.sid == aj.sid {
+            if dq > 0 && dq <= (i64::from(max_dist_y) + i64::from(ai.len)) && ai.sid == aj.sid {
                 let dr = ai.tpos - aj.tpos;
-                if dr > 0 && dq <= (max_dist_x + ai.len) as i64 {
+                if dr > 0 && dq <= (i64::from(max_dist_x) + i64::from(ai.len)) {
                     let dd = if dr > dq { dr - dq } else { dq - dr };
                     if dd <= bw as i64 {
                         let dg = if dr < dq { dr } else { dq };
@@ -491,7 +508,8 @@ pub fn mb_lchain_dp(
                             } else {
                                 0.0
                             };
-                            sc0 -= penalty_to_i64(lin_pen + 0.5 * log_pen);
+                            // SAFETY: same bandwidth and entry guard as above.
+                            sc0 -= unsafe { penalty_to_i64_unchecked(lin_pen + 0.5 * log_pen) };
                         }
                         tmp = sc0 as i32;
                     }
@@ -517,7 +535,7 @@ pub fn mb_lchain_dp(
         }
         if max_ii < 0
             || (ai.tpos - unsafe { (*a_ptr.add(max_ii as usize)).tpos }
-                <= (max_dist_x + ai.len) as i64
+                <= (i64::from(max_dist_x) + i64::from(ai.len))
                 && unsafe { *f_ptr.add(max_ii as usize) } < max_f)
         {
             max_ii = i;
@@ -567,6 +585,48 @@ mod tests {
 
         let far_band = mb_anchor_t { tpos: 180, ..a1 };
         assert_eq!(comput_sc(&far_band, &a0, 100, 100, 5, 0.01), i32::MIN);
+    }
+
+    #[test]
+    fn chaining_rejects_unrepresentable_penalties_and_anchor_counts() {
+        let a0 = mb_anchor_t {
+            sid: 0,
+            len: 10,
+            qpos: 19,
+            tpos: 119,
+            ..Default::default()
+        };
+        let a1 = mb_anchor_t {
+            qpos: 39,
+            tpos: 142,
+            ..a0
+        };
+        for penalty in [f32::NAN, f32::INFINITY, f32::MAX] {
+            assert_eq!(comput_sc(&a1, &a0, 100, 100, 20, penalty), i32::MIN);
+        }
+
+        for (n, penalty) in [(-1, 0.01), (3, 0.01), (2, f32::NAN), (2, f32::MAX)] {
+            let mut n_u = 1;
+            let mut u = vec![1];
+            let out = mb_lchain_dp(
+                (),
+                &l2b_t::default(),
+                100,
+                100,
+                20,
+                25,
+                5000,
+                1,
+                penalty,
+                n,
+                vec![a0, a1],
+                &mut n_u,
+                &mut u,
+            );
+            assert!(out.is_empty());
+            assert!(u.is_empty());
+            assert_eq!(n_u, 0);
+        }
     }
 
     #[test]

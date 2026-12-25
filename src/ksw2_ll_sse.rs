@@ -172,7 +172,6 @@ unsafe fn ksw_max_u8_native(mut v: std::arch::x86_64::__m128i) -> i32 {
 #[cfg(target_arch = "x86_64")]
 fn ksw_ll_u8_core_native(
     q: &kswq_t,
-    tlen: i32,
     target: &[u8],
     _gapo: i32,
     _gape: i32,
@@ -181,8 +180,7 @@ fn ksw_ll_u8_core_native(
     unsafe {
         let qlen = q.qlen as usize;
         let slen = q.slen.max(0) as usize;
-        let tlen = tlen.max(0) as usize;
-        let gapoe = std::arch::x86_64::_mm_set1_epi8((_gapo + _gape) as i8);
+        let gapoe = std::arch::x86_64::_mm_set1_epi8(_gapo.wrapping_add(_gape) as i8);
         let gape = std::arch::x86_64::_mm_set1_epi8(_gape as i8);
         let shift = std::arch::x86_64::_mm_set1_epi8(q.shift as i8);
         let zero = std::arch::x86_64::_mm_setzero_si128();
@@ -208,16 +206,16 @@ fn ksw_ll_u8_core_native(
                     let mut b_overflow = Vec::<u64>::new();
                     let mut gmax = 0u8;
                     let mut te = -1i32;
-                    for i in 0..tlen {
+                    for (i, &symbol) in target.iter().enumerate() {
                         let mut f = zero;
                         let mut max = zero;
-                        let s_base = target[i] as usize * slen;
+                        let Some(profile) = profile_row(q, slen, symbol) else {
+                            return ksw_llrst_t::default();
+                        };
                         let mut h = if slen == 0 { zero } else { h0[slen - 1] };
                         h = std::arch::x86_64::_mm_slli_si128::<1>(h);
-                        for j in 0..slen {
-                            let qp = std::arch::x86_64::_mm_loadu_si128(
-                                q.qp.as_ptr().add(s_base + j).cast(),
-                            );
+                        for (j, lanes) in profile.iter().enumerate() {
+                            let qp = std::arch::x86_64::_mm_loadu_si128(lanes.as_ptr().cast());
                             h = std::arch::x86_64::_mm_adds_epu8(h, qp);
                             h = std::arch::x86_64::_mm_subs_epu8(h, shift);
                             let mut e = e_vec[j];
@@ -344,7 +342,17 @@ fn ksw_ll_u8_core_native(
     }
 }
 
+#[inline]
+fn profile_row(q: &kswq_t, slen: usize, symbol: u8) -> Option<&[[u8; 16]]> {
+    if i32::from(symbol) >= q.m {
+        return None;
+    }
+    let start = usize::from(symbol).checked_mul(slen)?;
+    q.qp.get(start..)?.get(..slen)
+}
+
 /// Original C global function `ksw_ll_u8_core` from `minibwa/ksw2_ll_sse.c:121`.
+/// Returns the default result for an inconsistent target length or profile row.
 pub fn ksw_ll_u8_core(
     q: &kswq_t,
     tlen: i32,
@@ -353,14 +361,19 @@ pub fn ksw_ll_u8_core(
     _gape: i32,
     xtra: i32,
 ) -> ksw_llrst_t {
+    let Some(target) = target.get(..tlen.max(0) as usize) else {
+        return ksw_llrst_t::default();
+    };
+    let slen = q.slen.max(0) as usize;
+    if slen > q.qp.len() {
+        return ksw_llrst_t::default();
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        return ksw_ll_u8_core_native(q, tlen, target, _gapo, _gape, xtra);
+        return ksw_ll_u8_core_native(q, target, _gapo, _gape, xtra);
     }
     let qlen = q.qlen as usize;
-    let slen = q.slen.max(0) as usize;
-    let tlen = tlen.max(0) as usize;
-    let gapoe = crate::s2n_lite::_mm_set1_epi8(_gapo + _gape);
+    let gapoe = crate::s2n_lite::_mm_set1_epi8(_gapo.wrapping_add(_gape));
     let gape = crate::s2n_lite::_mm_set1_epi8(_gape);
     let shift = crate::s2n_lite::_mm_set1_epi8(q.shift as i32);
     let minsc = if (xtra & KSW_LL_SUBO) != 0 {
@@ -381,18 +394,20 @@ pub fn ksw_ll_u8_core(
     let mut b = Vec::<u64>::new();
     let mut gmax = 0u8;
     let mut te = -1i32;
-    for i in 0..tlen {
+    for (i, &symbol) in target.iter().enumerate() {
         let mut f = crate::s2n_lite::_mm_setzero_si128();
         let mut max = crate::s2n_lite::_mm_setzero_si128();
-        let s_base = target[i] as usize * slen;
+        let Some(profile) = profile_row(q, slen, symbol) else {
+            return ksw_llrst_t::default();
+        };
         let mut h = if slen == 0 {
             crate::s2n_lite::_mm_setzero_si128()
         } else {
             h0[slen - 1]
         };
         h = crate::s2n_lite::_mm_slli_si128::<1>(h);
-        for j in 0..slen {
-            h = crate::s2n_lite::_mm_adds_epu8(h, q.qp[s_base + j]);
+        for (j, &lanes) in profile.iter().enumerate() {
+            h = crate::s2n_lite::_mm_adds_epu8(h, lanes);
             h = crate::s2n_lite::_mm_subs_epu8(h, shift);
             let mut e = e_vec[j];
             h = crate::s2n_lite::_mm_max_epu8(h, e);
@@ -494,6 +509,7 @@ pub fn ksw_max_i16(x: [u8; 16]) -> i32 {
 }
 
 /// Original C global function `ksw_ll_i16_core` from `minibwa/ksw2_ll_sse.c:245`.
+/// Returns the default result for an inconsistent target length or profile row.
 pub fn ksw_ll_i16_core(
     q: &kswq_t,
     tlen: i32,
@@ -504,8 +520,13 @@ pub fn ksw_ll_i16_core(
 ) -> ksw_llrst_t {
     let qlen = q.qlen.max(0) as usize;
     let slen = q.slen.max(0) as usize;
-    let tlen = tlen.max(0) as usize;
-    let gapoe = crate::s2n_lite::_mm_set1_epi16(_gapo + _gape);
+    let Some(target) = target.get(..tlen.max(0) as usize) else {
+        return ksw_llrst_t::default();
+    };
+    if slen > q.qp.len() {
+        return ksw_llrst_t::default();
+    }
+    let gapoe = crate::s2n_lite::_mm_set1_epi16(_gapo.wrapping_add(_gape));
     let gape = crate::s2n_lite::_mm_set1_epi16(_gape);
     let minsc = if (xtra & KSW_LL_SUBO) != 0 {
         xtra & 0xffff
@@ -525,18 +546,20 @@ pub fn ksw_ll_i16_core(
     let mut b = Vec::<u64>::new();
     let mut gmax = 0i32;
     let mut te = -1i32;
-    for i in 0..tlen {
+    for (i, &symbol) in target.iter().enumerate() {
         let mut f = crate::s2n_lite::_mm_setzero_si128();
         let mut max = crate::s2n_lite::_mm_setzero_si128();
-        let s_base = target[i] as usize * slen;
+        let Some(profile) = profile_row(q, slen, symbol) else {
+            return ksw_llrst_t::default();
+        };
         let mut h = if slen == 0 {
             crate::s2n_lite::_mm_setzero_si128()
         } else {
             h0[slen - 1]
         };
         h = crate::s2n_lite::_mm_slli_si128::<2>(h);
-        for j in 0..slen {
-            h = crate::s2n_lite::_mm_adds_epi16(h, q.qp[s_base + j]);
+        for (j, &lanes) in profile.iter().enumerate() {
+            h = crate::s2n_lite::_mm_adds_epi16(h, lanes);
             let mut e = e_vec[j];
             h = crate::s2n_lite::_mm_max_epi16(h, e);
             h = crate::s2n_lite::_mm_max_epi16(h, f);
@@ -600,7 +623,7 @@ pub fn ksw_ll_i16_core(
             r.qe = tmp;
         }
     }
-    if !b.is_empty() {
+    if !b.is_empty() && q.max != 0 {
         let radius = (r.score + q.max as i32 - 1) / q.max as i32;
         let low = te - radius;
         let high = te + radius;
@@ -680,6 +703,30 @@ mod tests {
         let q = ksw_ll_qinit((), 1, 4, &[0, 1, 2, 3], 5, &mat);
         let r = ksw_ll_u8_core(&q, 4, &[0, 1, 2, 3], 5, 1, 0);
         assert_eq!((r.score, r.qe, r.te), (20, 3, 3));
+    }
+
+    #[test]
+    fn ll_cores_reject_short_target_buffers() {
+        let query = [0, 1, 0, 1];
+        let mat = [2, -1, -1, 2];
+        let q = ksw_ll_qinit((), 1, 4, &query, 2, &mat);
+        assert_eq!(
+            ksw_ll_u8_core(&q, 4, &query[..3], 5, 1, 0),
+            ksw_llrst_t::default()
+        );
+        let q = ksw_ll_qinit((), 2, 4, &query, 2, &mat);
+        assert_eq!(
+            ksw_ll_i16_core(&q, 4, &query[..3], 5, 1, 0),
+            ksw_llrst_t::default()
+        );
+    }
+
+    #[test]
+    fn ll_i16_skips_the_suboptimal_radius_when_the_matrix_has_no_positive_score() {
+        let seq = [0, 1, 0, 1];
+        let q = ksw_ll_qinit((), 2, 4, &seq, 2, &[-1; 4]);
+        let result = ksw_ll_i16_core(&q, 4, &seq, 5, 1, KSW_LL_SUBO);
+        assert_eq!((result.score, result.score2, result.te2), (0, -1, -1));
     }
 
     #[test]

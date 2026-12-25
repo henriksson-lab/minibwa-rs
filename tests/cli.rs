@@ -3,6 +3,17 @@ use std::process::{Command, Stdio};
 
 use minibwa_rs::cli::run_with_writers;
 
+fn assert_cli_error(args: &[&str], diagnostic: &str) {
+    let result = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "status for {args:?}");
+    assert!(result.stdout.is_empty(), "stdout for {args:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains(diagnostic), "stderr for {args:?}: {stderr}");
+}
+
 #[test]
 fn cli_prints_translated_top_level_usage_and_version() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
@@ -23,7 +34,10 @@ fn cli_prints_translated_top_level_usage_and_version() {
 
     let version = Command::new(rust_bin).arg("version").output().unwrap();
     assert_eq!(version.status.code(), Some(0));
-    assert_eq!(String::from_utf8(version.stdout).unwrap(), "0.7-r429-dirty\n");
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap(),
+        "0.7-r429-dirty\n"
+    );
     assert!(version.stderr.is_empty());
 }
 
@@ -151,7 +165,11 @@ fn cli_map_and_mem_version_match_original() {
             .args([command, "--version"])
             .output()
             .unwrap();
-        assert_eq!(rust.status.code(), Some(status), "rust status for {command}");
+        assert_eq!(
+            rust.status.code(),
+            Some(status),
+            "rust status for {command}"
+        );
         assert_eq!(
             original.status.code(),
             Some(status),
@@ -284,13 +302,8 @@ fn cli_index_stage_option_usage_errors_match_original() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_fa2bit_missing_input_segfaults_like_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+fn cli_fa2bit_missing_input_returns_error() {
     let dir =
         std::env::temp_dir().join(format!("minibwa_rs_missing_fa2bit_{}", std::process::id()));
     let missing = dir.join("missing.fa").to_string_lossy().into_owned();
@@ -300,16 +313,7 @@ fn cli_fa2bit_missing_input_segfaults_like_original() {
         vec!["fa2bit", &missing, &out],
         vec!["fa2bit", "-p", &missing, &out],
     ] {
-        let rust = Command::new(rust_bin).args(&args).output().unwrap();
-        let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(
-            rust.status.signal(),
-            original.status.signal(),
-            "signal for {args:?}"
-        );
-        assert_eq!(rust.status.signal(), Some(11), "rust signal for {args:?}");
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
-        assert_eq!(rust.stderr, original.stderr, "stderr for {args:?}");
+        assert_cli_error(&args, "could not read input");
     }
 }
 
@@ -338,9 +342,8 @@ fn cli_genraw_missing_input_diagnostic_matches_original() {
 }
 
 #[test]
-fn cli_genraw_single_strand_pac_failure_matches_original() {
+fn cli_genraw_accepts_single_strand_pac_shorter_than_a_word() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let dir = std::env::temp_dir().join(format!(
         "minibwa_rs_genraw_single_pac_{}",
         std::process::id()
@@ -349,7 +352,6 @@ fn cli_genraw_single_strand_pac_failure_matches_original() {
     let fasta = dir.join("in.fa");
     let pac = dir.join("in.pac");
     let rust_raw = dir.join("rust.raw");
-    let original_raw = dir.join("original.raw");
     std::fs::write(&fasta, b">ctg\nACGTACGT\n").unwrap();
     let fa2bit = Command::new(rust_bin)
         .args([
@@ -370,26 +372,25 @@ fn cli_genraw_single_strand_pac_failure_matches_original() {
         ])
         .output()
         .unwrap();
-    let original = Command::new(original_bin)
-        .args([
-            "genraw",
-            &pac.to_string_lossy(),
-            &original_raw.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(rust.status.code(), original.status.code());
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
+    assert!(
+        rust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rust.stderr)
+    );
+    // Primary row 2, two occurrences per base, and the packed BWT TTAACCGG.
+    let mut expected = [2u64, 2, 4, 6, 8]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>();
+    expected.extend_from_slice(&0xf05a_0000u32.to_le_bytes());
+    assert_eq!(std::fs::read(&rust_raw).unwrap(), expected);
 
     let full = std::path::Path::new("/dev/full");
     if full.exists() {
-        let args = ["genraw", &pac.to_string_lossy(), "/dev/full"];
-        let rust = Command::new(rust_bin).args(args).output().unwrap();
-        let original = Command::new(original_bin).args(args).output().unwrap();
-        assert_eq!(rust.status.code(), original.status.code());
-        assert_eq!(rust.stdout, original.stdout);
-        assert_eq!(rust.stderr, original.stderr);
+        assert_cli_error(
+            &["genraw", &pac.to_string_lossy(), "/dev/full"],
+            "Error writing to /dev/full",
+        );
     }
 
     let _ = std::fs::remove_dir_all(dir);
@@ -471,158 +472,66 @@ fn cli_bench_usage_errors_match_original() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_bench_unknown_type_aborts_like_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let args = ["bench", "-b", "unknown"];
-
-    let rust = Command::new(rust_bin).args(args).output().unwrap();
-    let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.signal(), Some(6));
-    assert_eq!(original.status.signal(), Some(6));
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
+fn cli_bench_unknown_type_returns_error() {
+    assert_cli_error(&["bench", "-b", "unknown"], "unknown benchmark type");
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_bench_missing_bwt_segfaults_like_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+fn cli_bench_missing_bwt_returns_error() {
     let missing = std::env::temp_dir().join(format!(
         "minibwa_rs_missing_bench_bwt_{}",
         std::process::id()
     ));
-    let missing = missing.to_string_lossy().into_owned();
-    let args = ["bench", &missing];
-
-    let rust = Command::new(rust_bin).args(args).output().unwrap();
-    let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.signal(), Some(11));
-    assert_eq!(original.status.signal(), Some(11));
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
+    assert_cli_error(&["bench", missing.to_str().unwrap()], "failed to load BWT");
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_raw2bwt_missing_raw_segfaults_like_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let dir =
-        std::env::temp_dir().join(format!("minibwa_rs_missing_raw2bwt_{}", std::process::id()));
-    let missing = dir.join("missing.raw");
-    let out = dir.join("out.mbw");
-    let args = [
-        "raw2bwt",
-        &missing.to_string_lossy(),
-        &out.to_string_lossy(),
-    ];
-
-    let rust = Command::new(rust_bin).args(args).output().unwrap();
-    let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.signal(), original.status.signal());
-    assert_eq!(rust.status.signal(), Some(11));
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_gensa_missing_input_segfaults_like_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let dir = std::env::temp_dir().join(format!("minibwa_rs_missing_gensa_{}", std::process::id()));
-    let missing_mbw = dir.join("missing.mbw").to_string_lossy().into_owned();
-    let missing_raw = dir.join("missing.raw").to_string_lossy().into_owned();
-    let out = dir.join("out.mbw").to_string_lossy().into_owned();
+fn cli_index_stages_return_errors_for_missing_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "minibwa_rs_missing_index_stage_{}",
+        std::process::id()
+    ));
+    let missing = dir.join("missing");
+    let output = dir.join("out");
+    let input = missing.to_str().unwrap();
+    let output = output.to_str().unwrap();
 
     for args in [
-        vec!["gensa", &missing_mbw, &out],
-        vec!["gensa", "-r", &missing_raw, &out],
+        vec!["raw2bwt", input, output],
+        vec!["gensa", input, output],
+        vec!["gensa", "-r", input, output],
+        vec!["genbwt", input, output],
+        vec!["index", input, output],
     ] {
-        let rust = Command::new(rust_bin).args(&args).output().unwrap();
-        let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(rust.status.signal(), original.status.signal());
-        assert_eq!(rust.status.signal(), Some(11));
-        assert_eq!(rust.stdout, original.stdout);
-        assert_eq!(rust.stderr, original.stderr);
+        assert_cli_error(&args, "could not read input");
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_index_truncated_binary_assertions_match_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+fn cli_index_stages_return_errors_for_truncated_inputs() {
     let dir = std::env::temp_dir().join(format!(
         "minibwa_rs_truncated_index_bin_{}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-
     let magic_l2b = dir.join("magic-only.l2b");
     let short_raw = dir.join("short.raw");
+    let output = dir.join("out");
     std::fs::write(&magic_l2b, b"L2B\x01").unwrap();
     std::fs::write(&short_raw, [0u8; 8]).unwrap();
 
-    for args in [
-        vec![
-            "genbwt".to_string(),
-            magic_l2b.to_string_lossy().into_owned(),
-            dir.join("out.mbw").to_string_lossy().into_owned(),
-        ],
-        vec![
-            "raw2bwt".to_string(),
-            short_raw.to_string_lossy().into_owned(),
-            dir.join("out2.mbw").to_string_lossy().into_owned(),
-        ],
-    ] {
-        let rust = Command::new(rust_bin).args(&args).output().unwrap();
-        let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(
-            rust.status.signal(),
-            original.status.signal(),
-            "signal for {args:?}"
+    for (command, input) in [("genbwt", magic_l2b), ("raw2bwt", short_raw)] {
+        assert_cli_error(
+            &[command, input.to_str().unwrap(), output.to_str().unwrap()],
+            "could not read input",
         );
-        assert_eq!(
-            rust.status.code(),
-            original.status.code(),
-            "status code for {args:?}"
-        );
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
-        if rust.status.signal().is_none() && rust.status.code() == Some(0) {
-            let rust_stderr = String::from_utf8(rust.stderr).unwrap();
-            let original_stderr = String::from_utf8(original.stderr).unwrap();
-            for stderr in [&rust_stderr, &original_stderr] {
-                assert!(stderr.starts_with("[M::main] Version: 0.7-r429-dirty\n"));
-                assert!(stderr.contains("[M::main] CMD:"));
-                assert!(stderr.contains("[M::main] Real time:"));
-            }
-        } else {
-            assert_eq!(rust.stderr, original.stderr, "stderr for {args:?}");
-        }
     }
-
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn cli_genraw_truncated_pac_seek_failure_matches_original() {
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+fn cli_genraw_rejects_invalid_pac_trailer() {
     let dir = std::env::temp_dir().join(format!(
         "minibwa_rs_truncated_genraw_pac_{}",
         std::process::id()
@@ -631,67 +540,22 @@ fn cli_genraw_truncated_pac_seek_failure_matches_original() {
     let pac = dir.join("short.pac");
     let out = dir.join("out.raw");
     std::fs::write(&pac, [0u8, 4]).unwrap();
-    let args = ["genraw", &pac.to_string_lossy(), &out.to_string_lossy()];
-
-    let rust = Command::new(rust_bin).args(args).output().unwrap();
-    let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.code(), Some(1));
-    assert_eq!(original.status.code(), Some(1));
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
+    assert_cli_error(
+        &["genraw", pac.to_str().unwrap(), out.to_str().unwrap()],
+        "invalid packed reference trailer",
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_assertion_abort_paths_match_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let dir = std::env::temp_dir().join(format!("minibwa_rs_assert_abort_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let reads = dir.join("reads.fa");
-    std::fs::write(&reads, b">r\nACGT\n").unwrap();
-    let missing_index = dir.join("missing-index");
-    let missing_l2b = dir.join("missing.l2b");
-    let missing_fasta = dir.join("missing.fa");
-    let out_prefix = dir.join("out");
-    let out_mbw = dir.join("out.mbw");
-
-    let cases = [
-        vec![
-            "map".to_string(),
-            missing_index.to_string_lossy().into_owned(),
-            reads.to_string_lossy().into_owned(),
-        ],
-        vec![
-            "genbwt".to_string(),
-            missing_l2b.to_string_lossy().into_owned(),
-            out_mbw.to_string_lossy().into_owned(),
-        ],
-        vec![
-            "index".to_string(),
-            missing_fasta.to_string_lossy().into_owned(),
-            out_prefix.to_string_lossy().into_owned(),
-        ],
-    ];
-
-    for args in cases {
-        let rust = Command::new(rust_bin).args(&args).output().unwrap();
-        let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(rust.status.signal(), Some(6), "rust signal for {args:?}");
-        assert_eq!(
-            original.status.signal(),
-            Some(6),
-            "original signal for {args:?}"
-        );
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
-        assert_eq!(rust.stderr, original.stderr, "stderr for {args:?}");
-    }
-
-    let _ = std::fs::remove_dir_all(dir);
+fn cli_map_missing_index_returns_error() {
+    let missing =
+        std::env::temp_dir().join(format!("minibwa_rs_missing_index_{}", std::process::id()));
+    assert_cli_error(
+        &["map", missing.to_str().unwrap(), "reads.fa"],
+        "failed to load index",
+    );
 }
 
 #[test]
@@ -1005,49 +869,25 @@ fn cli_fastmap_usage_errors_match_original() {
 }
 
 #[test]
-fn cli_fastmap_missing_inputs_match_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let index = format!("{manifest_dir}/minibwa/chrM-human");
+fn cli_fastmap_missing_inputs_return_errors() {
     let dir =
         std::env::temp_dir().join(format!("minibwa_rs_fastmap_missing_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
     let missing_index = dir.join("missing-index");
     let missing_reads = dir.join("missing.fa");
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
 
-    let args = [
-        "fastmap".to_string(),
-        missing_index.to_string_lossy().into_owned(),
-        missing_reads.to_string_lossy().into_owned(),
-    ];
-    let rust = Command::new(rust_bin).args(&args).output().unwrap();
-    let original = Command::new(original_bin).args(&args).output().unwrap();
-    assert_eq!(rust.status.signal(), original.status.signal());
-    assert_eq!(rust.status.signal(), Some(11));
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
-
-    let args = [
-        "fastmap".to_string(),
-        index,
-        missing_reads.to_string_lossy().into_owned(),
-    ];
-    let rust = Command::new(rust_bin).args(&args).output().unwrap();
-    let original = Command::new(original_bin).args(&args).output().unwrap();
-    assert_eq!(rust.status.code(), original.status.code());
-    assert_eq!(rust.stdout, original.stdout);
-    assert!(rust.stdout.is_empty());
-    let rust_stderr = String::from_utf8(rust.stderr).unwrap();
-    let original_stderr = String::from_utf8(original.stderr).unwrap();
-    assert!(rust_stderr.starts_with("[M::main] Version: "));
-    assert!(original_stderr.starts_with("[M::main] Version: "));
-    assert!(rust_stderr.contains("[M::main] CMD:"));
-    assert!(original_stderr.contains("[M::main] CMD:"));
-
-    let _ = std::fs::remove_dir_all(dir);
+    assert_cli_error(
+        &[
+            "fastmap",
+            missing_index.to_str().unwrap(),
+            missing_reads.to_str().unwrap(),
+        ],
+        "failed to load index",
+    );
+    assert_cli_error(
+        &["fastmap", index, missing_reads.to_str().unwrap()],
+        "failed to open read file",
+    );
 }
 
 #[test]
@@ -1323,6 +1163,45 @@ fn cli_map_debug_anchor_positions_stderr_matches_original_on_real_index_single_r
 }
 
 #[test]
+fn cli_parallel_paired_mapping_can_write_worker_diagnostics() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
+        .args([
+            "map",
+            "-t",
+            "2",
+            "minibwa/chrM-human",
+            "minibwa/test/chrM-read_1.fa.gz",
+            "minibwa/test/chrM-read_2.fa.gz",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "paired mapping timed out: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("[M::mb_pestat::FR]"), "{stderr}");
+}
+
+#[test]
 fn cli_map_warns_like_original_for_unbalanced_paired_inputs() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
@@ -1364,11 +1243,16 @@ fn cli_map_warns_like_original_for_unbalanced_paired_inputs() {
         "[W::mb_bseq_read_frag]\u{1b}[1;31m query files have different number of records; extra records skipped.\u{1b}[0m";
     let rust_stderr = String::from_utf8(rust.stderr).unwrap();
     let original_stderr = String::from_utf8(original.stderr).unwrap();
-    assert!(rust.status.success());
     assert!(original.status.success());
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust_stderr.matches(warning).count(), 1);
     assert!(original_stderr.contains(warning));
+    if cfg!(feature = "validateinput") {
+        assert_eq!(rust.status.code(), Some(1));
+        assert!(rust_stderr.contains("ERROR: query files have different number of records"));
+    } else {
+        assert!(rust.status.success());
+        assert_eq!(rust.stdout, original.stdout);
+        assert_eq!(rust_stderr.matches(warning).count(), 1);
+    }
 }
 
 #[test]
@@ -1457,6 +1341,13 @@ fn cli_map_warns_like_original_for_truncated_fastq_quality() {
         ];
         let rust = Command::new(rust_bin).args(args).output().unwrap();
         let original = Command::new(original_bin).args(args).output().unwrap();
+        if cfg!(feature = "validateinput") {
+            assert_eq!(rust.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&rust.stderr);
+            assert!(stderr.contains("FASTQ record 'bad'"), "{stderr}");
+            assert!(stderr.contains("quality bytes"), "{stderr}");
+            continue;
+        }
         assert_eq!(rust.status.code(), Some(0));
         assert_eq!(original.status.code(), Some(0));
         assert_eq!(rust.stdout, original.stdout);
@@ -1923,7 +1814,7 @@ fn cli_map_wrapped_fasta_fastq_records_match_original() {
     let fasta = dir.join("wrapped.fa");
     std::fs::write(
         &fasta,
-        format!(">wrapped_fa comment=fasta\n{seq_a}\n{seq_b}\n").as_bytes(),
+        format!(">wrapped_fa comment=fasta\r\n{seq_a}\r\n\r\n{seq_b}\r\n").as_bytes(),
     )
     .unwrap();
 
@@ -1935,7 +1826,8 @@ fn cli_map_wrapped_fasta_fastq_records_match_original() {
     let (qual_a, qual_b) = qual.split_at(73);
     std::fs::write(
         &fastq,
-        format!("@wrapped_fq comment=fastq\n{seq_a}\n{seq_b}\n+\n{qual_a}\n{qual_b}\n").as_bytes(),
+        format!("@wrapped_fq comment=fastq\r\n{seq_a}\r\n\r\n{seq_b}\r\n+\r\n{qual_a}\r\n\r\n{qual_b}\r\n")
+            .as_bytes(),
     )
     .unwrap();
 
@@ -1957,6 +1849,15 @@ fn cli_map_wrapped_fasta_fastq_records_match_original() {
             "original status for {args:?}"
         );
         assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
+    }
+
+    for path in [&fasta, &fastq] {
+        let args = ["fastmap", "-l", "19", &index, path.to_str().unwrap()];
+        let rust = Command::new(rust_bin).args(args).output().unwrap();
+        let original = Command::new(original_bin).args(args).output().unwrap();
+        assert!(rust.status.success());
+        assert!(original.status.success());
+        assert_eq!(rust.stdout, original.stdout, "fastmap stdout for {path:?}");
     }
 
     let _ = std::fs::remove_dir_all(dir);
@@ -2072,53 +1973,183 @@ fn cli_map_missing_query_file_diagnostic_matches_original() {
     assert!(!original_stderr.contains("os error"));
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_map_bare_kalloc_fatal_before_index_load_like_original() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let index = format!("{manifest_dir}/minibwa/chrM-human");
-    let reads = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
-
-    let args = ["map", "--chain-only", "--kalloc", &index, &reads];
-    let rust = Command::new(rust_bin).args(args).output().unwrap();
-    let original = Command::new(original_bin).args(args).output().unwrap();
-
-    assert_eq!(rust.status.signal(), original.status.signal());
-    assert_eq!(rust.status.signal(), Some(11));
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
+fn cli_map_bare_kalloc_returns_error() {
+    assert_cli_error(
+        &["map", "--chain-only", "--kalloc", "index", "reads.fa"],
+        "--kalloc requires 'yes' or 'no'",
+    );
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_map_nonpositive_threads_fatal_after_index_load_like_original() {
-    use std::os::unix::process::ExitStatusExt;
+fn cli_map_nonpositive_threads_return_errors() {
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let reads = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/minibwa/test/chrM-read_1.fa.gz"
+    );
+    for threads in ["0", "-1"] {
+        assert_cli_error(
+            &["map", "--chain-only", "-t", threads, index, reads],
+            "thread count must be positive",
+        );
+    }
+}
 
+#[test]
+fn cli_map_rejects_scoring_options_that_make_the_mapper_undefined() {
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let reads = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/minibwa/test/chrM-read_1.fa.gz"
+    );
+    for (options, error) in [
+        (&["-A", "0"][..], "match score must be"),
+        (
+            &["-E", "0,0", "-O", "1,1"][..],
+            "gap extension penalties must be",
+        ),
+        (&["-c", "-2"][..], "seed occurrence limits must be"),
+        (&["-A", "127", "-B", "127"][..], "one-base gap penalty"),
+        (
+            &["-O", "2147483647,2147483647"][..],
+            "gap opening penalties must be",
+        ),
+        (
+            &["-g", "-2147483648"][..],
+            "gap size and bandwidths must be nonnegative",
+        ),
+        (
+            &["-w", "-2147483648"][..],
+            "gap size and bandwidths must be nonnegative",
+        ),
+    ] {
+        let mut args = vec!["map"];
+        args.extend_from_slice(options);
+        args.extend([index, reads]);
+        assert_cli_error(&args, error);
+    }
+}
+
+#[test]
+fn cli_map_handles_maximum_minimum_alignment_score() {
+    let bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let reads = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/minibwa/test/chrM-read_1.fa.gz"
+    );
+    let out = Command::new(bin)
+        .args(["map", "-f", "-u", "-s", "2147483647", index, reads])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn cli_map_debug_prints_names_of_reads_without_seeds() {
+    let bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let mut child = Command::new(bin)
+        .args(["map", "-f", "--dbg-qname", index, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b">no_seed\nNNNNNNNNNNNNNNNNNNNN\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|line| line == "QN\tno_seed"));
+}
+
+#[test]
+fn cli_map_extends_an_even_seed_from_its_midpoint() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let index = format!("{manifest_dir}/minibwa/chrM-human");
-    let reads = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let run = |bin: &str| {
+        let mut child = Command::new(bin)
+            .args(["map", "-f", "-l", "10", "-m", "15", "-s", "10", index, "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b">q194\nATAAGGAAAGGTTAAAAAAA\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let original = run(original_bin);
+    assert!(String::from_utf8_lossy(&original).contains("\tcg:Z:20M"));
+    assert_eq!(run(rust_bin), original);
+}
 
-    for threads in ["0", "-1"] {
-        let args = ["map", "--chain-only", "-t", threads, &index, &reads];
-        let rust = Command::new(rust_bin).args(args).output().unwrap();
-        let original = Command::new(original_bin).args(args).output().unwrap();
+#[test]
+fn cli_map_handles_maximum_unpaired_penalty() {
+    let bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let out = Command::new(bin)
+        .args([
+            "map",
+            "-f",
+            "-U",
+            "2147483647",
+            "minibwa/chrM-human",
+            "minibwa/test/chrM-read_1.fa.gz",
+            "minibwa/test/chrM-read_2.fa.gz",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.stdout.is_empty());
+}
 
-        assert_eq!(rust.status.signal(), original.status.signal());
-        assert_eq!(rust.status.signal(), Some(11));
-        assert_eq!(rust.stdout, original.stdout);
-
-        let rust_stderr = String::from_utf8(rust.stderr).unwrap();
-        let original_stderr = String::from_utf8(original.stderr).unwrap();
-        assert!(rust_stderr.starts_with("[M::main_map::"));
-        assert!(original_stderr.starts_with("[M::main_map::"));
-        assert!(rust_stderr.contains("] index loaded\n"));
-        assert!(original_stderr.contains("] index loaded\n"));
+#[test]
+fn cli_map_accepts_maximum_chaining_distance_and_alignment_band() {
+    let bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let reads = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/minibwa/test/chrM-read_1.fa.gz"
+    );
+    for opt in ["-w", "-g"] {
+        let out = Command::new(bin)
+            .args(["map", "-f", opt, "2147483647", index, reads])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{opt}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty(), "{opt}");
     }
 }
 
@@ -2497,6 +2528,66 @@ fn cli_index_low_memory_outputs_match_original_for_small_fasta() {
 }
 
 #[test]
+fn cli_index_low_memory_handles_short_and_singleton_blocks() {
+    let bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let dir = std::env::temp_dir().join(format!(
+        "minibwa_rs_index_edge_blocks_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("in.fa");
+    let normal = dir.join("normal");
+    let low = dir.join("low");
+    for (seq, block, meth) in [
+        ("C", "16", true),
+        ("nAgCnAt", "16", false),
+        ("SNCtAStAa", "16", false),
+        ("nAgCnAtctnGTcTG", "16", false),
+        ("SaNnAncggGtcCtNcAcAACAaGGggNGgaTTNSCASGATctAgTttTcaGncnCGnTNTtTC", "64", true),
+        ("nGSCACcGccaACTNncNCNntTTTctGaAaAaGgNgaTgNCANTTggnNtNcSgnGcnaGgacCCAatgTTAAtaGCctcSancGAnCaatgNtAcntcSccgtcGSaAnTgGcCCGTGCnSTCCGg", "16", false),
+    ] {
+        std::fs::write(&fasta, format!(">a comment\r\n{seq}\r\n\r\n")).unwrap();
+        for (prefix, options) in [
+            (&normal, &[][..]),
+            (&low, &["-l", "-b", block][..]),
+        ] {
+            let mut cmd = Command::new(bin);
+            cmd.arg("index").args(options);
+            if meth {
+                cmd.arg("--meth");
+            }
+            let out = cmd.arg(&fasta).arg(prefix).output().unwrap();
+            assert!(out.status.success(), "{options:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let suffixes = if meth { &["mbw", "meth.mbw"][..] } else { &["mbw"][..] };
+        for suffix in suffixes {
+            assert_eq!(
+                std::fs::read(normal.with_extension(suffix)).unwrap(),
+                std::fs::read(low.with_extension(suffix)).unwrap(),
+                "reference length {}, block size {block}, {suffix}",
+                seq.len()
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_index_rejects_an_empty_reference() {
+    let dir = std::env::temp_dir().join(format!("minibwa_rs_index_empty_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("empty.fa");
+    let prefix = dir.join("idx");
+    std::fs::write(&fasta, b">empty\n").unwrap();
+    assert_cli_error(
+        &["index", fasta.to_str().unwrap(), prefix.to_str().unwrap()],
+        "contains no bases",
+    );
+    assert!(!prefix.with_extension("mbw").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn cli_index_low_memory_meth_outputs_match_original_for_small_fasta() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
@@ -2752,9 +2843,7 @@ fn cli_fa2bit_stdin_stdout_matches_original() {
 }
 
 #[test]
-fn cli_fa2bit_output_open_failure_matches_original() {
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+fn cli_fa2bit_output_open_failure_returns_error() {
     let dir = std::env::temp_dir().join(format!(
         "minibwa_rs_cli_fa2bit_o_fail_{}",
         std::process::id()
@@ -2771,25 +2860,16 @@ fn cli_fa2bit_output_open_failure_matches_original() {
         args.extend(extra.iter().map(|s| s.to_string()));
         args.extend([fasta_s, out_s]);
 
-        let rust = Command::new(rust_bin).args(&args).output().unwrap();
-        let original = Command::new(original_bin).args(&args).output().unwrap();
-
-        assert_eq!(rust.status.code(), Some(0), "rust status for {args:?}");
-        assert_eq!(
-            original.status.code(),
-            Some(0),
-            "original status for {args:?}"
-        );
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_cli_error(&args, "could not write");
     }
 
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn cli_index_save_failure_exit_paths_match_original() {
+fn cli_index_save_failures_return_errors() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let dir = std::env::temp_dir().join(format!(
         "minibwa_rs_cli_index_save_fail_{}",
         std::process::id()
@@ -2876,24 +2956,15 @@ fn cli_index_save_failure_exit_paths_match_original() {
                 .into_owned(),
         ],
     ] {
-        let rust = Command::new(rust_bin).args(&args).output().unwrap();
-        let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(rust.status.code(), Some(0), "rust status for {args:?}");
-        assert_eq!(
-            original.status.code(),
-            Some(0),
-            "original status for {args:?}"
-        );
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_cli_error(&args, "could not write");
     }
 
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn cli_index_low_memory_missing_prefix_diagnostic_matches_original() {
-    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
-    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+fn cli_index_low_memory_missing_prefix_returns_error() {
     let dir = std::env::temp_dir().join(format!(
         "minibwa_rs_cli_index_lowmem_fail_{}",
         std::process::id()
@@ -2909,11 +2980,7 @@ fn cli_index_low_memory_missing_prefix_diagnostic_matches_original() {
         &prefix.to_string_lossy(),
     ];
 
-    let rust = Command::new(rust_bin).args(args).output().unwrap();
-    let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.code(), original.status.code());
-    assert_eq!(rust.stdout, original.stdout);
-    assert_eq!(rust.stderr, original.stderr);
+    assert_cli_error(&args, "could not write");
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -3370,4 +3437,194 @@ fn cli_map_full_alignment_matches_original_on_yeast_10k_subset() {
         );
         assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
     }
+}
+
+/// Replace C's elapsed-time fields so that two runs' stderr can be compared.
+fn normalize_diagnostics(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(|line| {
+            if line.starts_with("[M::main] Real time:") {
+                return "[M::main] Real time: X".to_string();
+            }
+            if let Some(rest) = line.strip_prefix("[M::main] CMD: ") {
+                let args = rest.split_once(' ').map_or("", |(_, args)| args);
+                return format!("[M::main] CMD: BIN {args}");
+            }
+            match (line.find("::"), line.find(']')) {
+                (Some(_), Some(end)) if line[..end].contains('*') => {
+                    let start = line[..end].rfind("::").unwrap();
+                    format!("{}::T{}", &line[..start], &line[end..])
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn cli_mem_verbosity_and_pair_statistics_match_original() {
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let index = format!("{manifest_dir}/minibwa/chrM-human");
+    let read1 = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
+    let read2 = format!("{manifest_dir}/minibwa/test/chrM-read_2.fa.gz");
+
+    for verbose in [None, Some("0"), Some("2"), Some("3")] {
+        let mut args = vec!["mem", "-t2"];
+        if let Some(level) = verbose {
+            args.extend(["-v", level]);
+        }
+        args.extend([index.as_str(), read1.as_str(), read2.as_str()]);
+        let rust = Command::new(rust_bin).args(&args).output().unwrap();
+        let original = Command::new(original_bin).args(&args).output().unwrap();
+        assert_eq!(rust.status.code(), Some(0), "status for {args:?}");
+        assert_eq!(original.status.code(), Some(0), "status for {args:?}");
+        let rust_stderr = normalize_diagnostics(&rust.stderr);
+        assert_eq!(
+            rust_stderr,
+            normalize_diagnostics(&original.stderr),
+            "stderr for {args:?}"
+        );
+        let quiet = matches!(verbose, Some("0") | Some("2"));
+        assert_eq!(rust_stderr.is_empty(), quiet, "stderr for {args:?}");
+        if !quiet {
+            assert!(rust_stderr.contains("] mapped 302000 bp in 2000 sequences"));
+            assert!(rust_stderr.contains("[M::mb_pestat::FR] (25, 50, 75) percentile:"));
+        }
+    }
+}
+
+#[test]
+fn cli_mem_verbosity_zero_suppresses_read_group_errors() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let index = format!("{manifest_dir}/minibwa/chrM-human");
+    let reads = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+
+    let loud = Command::new(rust_bin)
+        .args(["mem", "-R", "bad", &index, &reads])
+        .output()
+        .unwrap();
+    assert_eq!(loud.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&loud.stderr)
+        .contains("[ERROR] the read group line is not started with @RG\n"));
+
+    let quiet = Command::new(rust_bin)
+        .args(["mem", "-v", "0", "-R", "bad", &index, &reads])
+        .output()
+        .unwrap();
+    assert_eq!(quiet.status.code(), Some(1));
+    assert!(quiet.stderr.is_empty(), "{:?}", String::from_utf8_lossy(&quiet.stderr));
+}
+
+#[test]
+fn run_with_writers_collects_worker_diagnostics_in_order() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let index = format!("{manifest_dir}/minibwa/chrM-human");
+    let read1 = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
+    let read2 = format!("{manifest_dir}/minibwa/test/chrM-read_2.fa.gz");
+    let argv = ["minibwa-rs", "map", "-t4", &index, &read1, &read2]
+        .map(String::from)
+        .to_vec();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = run_with_writers(&argv, &mut stdout, &mut stderr).unwrap();
+    assert_eq!(status, 0);
+    let stderr = normalize_diagnostics(&stderr);
+    let lines = stderr.lines().collect::<Vec<_>>();
+    assert_eq!(lines.first(), Some(&"[M::main_map::T] index loaded"));
+    let pestat = lines
+        .iter()
+        .position(|l| l.starts_with("[M::mb_pestat] # candidate unique pairs"))
+        .expect("pair statistics in the supplied writer");
+    let mapped = lines
+        .iter()
+        .position(|l| l.starts_with("[M::worker_pipeline::T] mapped "))
+        .expect("batch progress in the supplied writer");
+    let footer = lines
+        .iter()
+        .position(|l| l.starts_with("[M::main] Version: "))
+        .expect("footer");
+    assert!(pestat < mapped && mapped < footer, "{stderr}");
+}
+
+#[test]
+fn run_with_writers_mem_verbosity_zero_writes_no_diagnostics() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let index = format!("{manifest_dir}/minibwa/chrM-human");
+    let read1 = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
+    let read2 = format!("{manifest_dir}/minibwa/test/chrM-read_2.fa.gz");
+    let mut stderr = Vec::new();
+    let quiet = ["minibwa-rs", "mem", "-v", "0", &index, &read1, &read2]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(run_with_writers(&quiet, &mut Vec::new(), &mut stderr).unwrap(), 0);
+    assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+
+    // A later run in the same process starts again from the default level.
+    let default = ["minibwa-rs", "mem", &index, &read1]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(run_with_writers(&default, &mut Vec::new(), &mut stderr).unwrap(), 0);
+    assert!(String::from_utf8_lossy(&stderr).contains("] index loaded\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_reports_failed_diagnostic_writes_without_panicking() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let index = format!("{manifest_dir}/minibwa/chrM-human");
+    let reads = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
+        .args(["mem", &index, &reads])
+        .stderr(full)
+        .output()
+        .unwrap();
+    // The process cannot report on a full stderr, but it must exit with an
+    // error status rather than abort from a panic (status 101).
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn cli_bench_printed_values_match_original_including_negative_values() {
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+    let mbw = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human.mbw");
+    for kind in ["2a", "sa", "msa"] {
+        let args = ["bench", "-p", "-n", "6000", "-b", kind, mbw];
+        let rust = Command::new(rust_bin).args(args).output().unwrap();
+        let original = Command::new(original_bin).args(args).output().unwrap();
+        assert_eq!(rust.status.code(), Some(0), "status for {kind}");
+        assert_eq!(rust.stdout, original.stdout, "stdout for {kind}");
+    }
+    // The sampled suffix array includes the sentinel, which C prints as -1.
+    let sa = Command::new(rust_bin)
+        .args(["bench", "-p", "-n", "6000", "-b", "sa", mbw])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&sa.stdout).lines().any(|v| v == "-1"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_bench_reports_failed_value_writes() {
+    let mbw = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human.mbw");
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
+        .args(["bench", "-p", "-n", "100000", mbw])
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("ERROR: "));
 }

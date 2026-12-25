@@ -1,15 +1,13 @@
 #![allow(unused_variables, dead_code, non_snake_case)]
 
 use crate::bseq::mb_bseq1_t;
+use crate::diag::{diagln, Diag, LEVEL_ERROR};
 use crate::kommon::{kom_sprintf_arg, kom_sprintf_lite, kstring_t, KOM_COMP_TABLE};
 use crate::l2bit::l2b_t;
 use crate::options::{mb_opt_t, MB_F_2ND_SEQ, MB_F_COPY_COMMENT, MB_F_PAF, MB_F_SUPP_SOFT};
 use crate::pe::{mb_hit_buf_t, mb_hit_t};
-use std::sync::{Mutex, OnceLock};
 
 const MB_CIGAR_STR: &[u8] = b"MIDNSHP=XB";
-
-static MB_RG_ID: OnceLock<Mutex<String>> = OnceLock::new();
 
 #[inline(always)]
 fn append_bytes(s: &mut kstring_t, bytes: &[u8]) {
@@ -215,26 +213,38 @@ pub fn mb_escape(s: &str) -> String {
 
 /// Original C static function `sam_write_rg_line` from `minibwa/format.c:66`.
 pub fn sam_write_rg_line(str_: &mut kstring_t, s: Option<&str>) -> i32 {
-    let store = MB_RG_ID.get_or_init(|| Mutex::new(String::new()));
-    store.lock().unwrap().clear();
+    match write_rg_line(str_, s) {
+        Ok(_) => 0,
+        Err(error) => {
+            report_rg_error(error);
+            -1
+        }
+    }
+}
+
+fn report_rg_error(error: &str) {
+    let diag = Diag::process();
+    diagln!(diag, LEVEL_ERROR, "{error}");
+}
+
+/// Write the escaped read-group line. On failure, returns the C diagnostic,
+/// which the caller reports at the error verbosity level.
+fn write_rg_line(str_: &mut kstring_t, s: Option<&str>) -> Result<Option<String>, &'static str> {
     let Some(s) = s else {
-        return 0;
+        return Ok(None);
     };
     let s = cstr_str(s);
     if !s.starts_with("@RG") {
-        eprintln!("[ERROR] the read group line is not started with @RG");
-        return -1;
+        return Err("[ERROR] the read group line is not started with @RG");
     }
     if s.as_bytes().contains(&b'\t') {
-        eprintln!(
-                "[ERROR] the read group line contained literal <tab> characters -- replace with escaped tabs: \\t"
-            );
-        return -1;
+        return Err(
+            "[ERROR] the read group line contained literal <tab> characters -- replace with escaped tabs: \\t",
+        );
     }
     let rg_line = mb_escape(s);
     let Some(id_start0) = rg_line.find("\tID:") else {
-        eprintln!("[ERROR] no ID within the read group line");
-        return -1;
+        return Err("[ERROR] no ID within the read group line");
     };
     let id_start = id_start0 + 4;
     let id_end = rg_line[id_start..]
@@ -242,12 +252,11 @@ pub fn sam_write_rg_line(str_: &mut kstring_t, s: Option<&str>) -> i32 {
         .map(|x| id_start + x)
         .unwrap_or(rg_line.len());
     if id_end - id_start + 1 > 256 {
-        eprintln!("[ERROR] @RG:ID is longer than 255 characters");
-        return -1;
+        return Err("[ERROR] @RG:ID is longer than 255 characters");
     }
-    *store.lock().unwrap() = rg_line[id_start..id_end].to_string();
     kom_sprintf_lite(str_, "%s\n", &[kom_sprintf_arg::s(&rg_line)]);
-    0
+    let id = &rg_line[id_start..id_end];
+    Ok((!id.is_empty()).then(|| id.to_owned()))
 }
 
 /// Original C global function `mb_fmt_sam_hdr` from `minibwa/format.c:101`.
@@ -258,7 +267,22 @@ pub fn mb_fmt_sam_hdr(
     ver: Option<&str>,
     argv: &[&str],
 ) -> i32 {
-    let mut ret = 0;
+    match mb_fmt_sam_hdr_with_rg(str_, idx, rg, ver, argv) {
+        Ok(_) => 0,
+        Err(error) => {
+            report_rg_error(error);
+            -1
+        }
+    }
+}
+
+pub(crate) fn mb_fmt_sam_hdr_with_rg(
+    str_: &mut kstring_t,
+    idx: Option<&l2b_t>,
+    rg: Option<&str>,
+    ver: Option<&str>,
+    argv: &[&str],
+) -> Result<Option<String>, &'static str> {
     str_.l = 0;
     kom_sprintf_lite(str_, "@HD\tVN:1.6\tSO:unsorted\tGO:query\n", &[]);
     if let Some(idx) = idx {
@@ -273,9 +297,7 @@ pub fn mb_fmt_sam_hdr(
             );
         }
     }
-    if rg.is_some() {
-        ret = sam_write_rg_line(str_, rg);
-    }
+    let rg_id = write_rg_line(str_, rg);
     kom_sprintf_lite(str_, "@PG\tID:minibwa\tPN:minibwa", &[]);
     if let Some(ver) = ver {
         kom_sprintf_lite(str_, "\tVN:%s", &[kom_sprintf_arg::s(ver)]);
@@ -287,24 +309,12 @@ pub fn mb_fmt_sam_hdr(
         }
     }
     kom_sprintf_lite(str_, "\n", &[]);
-    ret
+    rg_id
 }
 
 /// Original C static function `str_enlarge` from `minibwa/format.c:125`.
 pub fn str_enlarge(s: &mut kstring_t, l: i32) {
-    let need = s.l + l as usize + 1;
-    if need > s.m {
-        s.m = need;
-        s.m = s.m.wrapping_sub(1);
-        s.m |= s.m >> 1;
-        s.m |= s.m >> 2;
-        s.m |= s.m >> 4;
-        s.m |= s.m >> 8;
-        s.m |= s.m >> 16;
-        s.m |= s.m >> 32;
-        s.m = s.m.wrapping_add(1);
-        s.s.resize(s.m, 0);
-    }
+    crate::kommon::str_enlarge((), s, l);
 }
 
 /// Original C static function `str_copy` from `minibwa/format.c:134`.
@@ -438,6 +448,26 @@ pub fn mb_fmt_sam(
     opt: &mb_opt_t,
     seg_idx: i32,
     mate_qlen: i32,
+) {
+    mb_fmt_sam_with_rg(
+        km, s, l2b, t, n_seg, n_hit, hit, hit_idx, opt, seg_idx, mate_qlen, None,
+    )
+}
+
+/// Format a SAM record for an explicitly selected read group.
+pub fn mb_fmt_sam_with_rg(
+    km: (),
+    s: &mut kstring_t,
+    l2b: &l2b_t,
+    t: &mb_bseq1_t,
+    n_seg: i32,
+    n_hit: &[i32],
+    hit: &[mb_hit_buf_t],
+    hit_idx: i32,
+    opt: &mb_opt_t,
+    seg_idx: i32,
+    mate_qlen: i32,
+    rg_id: Option<&str>,
 ) {
     assert!(n_seg == 1 || n_seg == 2);
     let n_h = n_hit[seg_idx as usize];
@@ -612,13 +642,8 @@ pub fn mb_fmt_sam(
         }
     }
 
-    let rg_id = MB_RG_ID
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-        .unwrap()
-        .clone();
-    if !rg_id.is_empty() {
-        kom_sprintf_lite(s, "\tRG:Z:%s", &[kom_sprintf_arg::s(&rg_id)]);
+    if let Some(rg_id) = rg_id.filter(|id| !id.is_empty()) {
+        kom_sprintf_lite(s, "\tRG:Z:%s", &[kom_sprintf_arg::s(rg_id)]);
     }
     if n_seg > 2 {
         kom_sprintf_lite(s, "\tFI:i:%d", &[kom_sprintf_arg::d(seg_idx)]);
@@ -779,9 +804,26 @@ pub fn mb_format(
     seg_idx: i32,
     mate_qlen: i32,
 ) {
+    mb_format_with_rg(km, s, l2b, t, n_seg, n_hit, hit, hit_idx, opt, seg_idx, mate_qlen, None)
+}
+
+pub(crate) fn mb_format_with_rg(
+    km: (),
+    s: &mut kstring_t,
+    l2b: &l2b_t,
+    t: &mb_bseq1_t,
+    n_seg: i32,
+    n_hit: &[i32],
+    hit: &[mb_hit_buf_t],
+    hit_idx: i32,
+    opt: &mb_opt_t,
+    seg_idx: i32,
+    mate_qlen: i32,
+    rg_id: Option<&str>,
+) {
     if (opt.flag & MB_F_PAF) == 0 {
-        mb_fmt_sam(
-            km, s, l2b, t, n_seg, n_hit, hit, hit_idx, opt, seg_idx, mate_qlen,
+        mb_fmt_sam_with_rg(
+            km, s, l2b, t, n_seg, n_hit, hit, hit_idx, opt, seg_idx, mate_qlen, rg_id,
         );
     } else {
         let p = if hit_idx >= 0 {
@@ -1172,9 +1214,8 @@ mod tests {
             ..Default::default()
         };
         let mut out = kstring_t::default();
-        sam_write_rg_line(&mut out, Some("@RG\\tID:grp2"));
         out.l = 0;
-        mb_format(
+        mb_fmt_sam_with_rg(
             (),
             &mut out,
             &l2b,
@@ -1186,10 +1227,11 @@ mod tests {
             &opt_with_flag(0),
             0,
             0,
+            Some("grp2"),
         );
         let got = String::from_utf8_lossy(&out.s[..out.l]);
         assert!(got.starts_with("q1\t16\tchr1\t10\t42\t1S4M1S\t*\t0\t0\tTTACGT\tfedcba"));
-        assert!(got.contains("\tNM:i:0\tAS:i:12\tms:i:12\tmd:i:12\n"));
+        assert!(got.contains("\tRG:Z:grp2\tNM:i:0\tAS:i:12\tms:i:12\tmd:i:12\n"));
     }
 
     #[test]

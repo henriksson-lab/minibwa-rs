@@ -5,11 +5,11 @@ use crate::fastmap::main_fastmap;
 use crate::index::{main_fa2bit, main_genbwt, main_genraw, main_gensa, main_index, main_raw2bwt};
 use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
 use crate::kommon::{
-    kom_atoi, kom_cputime, kom_panic, kom_parse_num, kom_peakrss, kom_realtime, kom_splitmix64,
+    kom_atoi, kom_cputime, kom_parse_num, kom_peakrss, kom_realtime, kom_splitmix64,
 };
 use crate::l2bit::{l2b_getseq, l2b_load};
 use crate::map_main::{main_map, main_mem};
-use std::io::Write;
+use std::io::{self, Write};
 
 pub const MB_VERSION: &str = "0.7-r429-dirty";
 
@@ -62,7 +62,7 @@ pub fn usage(to_stdout: bool, is_long: i32) -> (i32, String) {
 pub fn main(argv: &[String]) -> i32 {
     let argc = argv.len();
     let _ = kom_realtime();
-    if argc == 1 {
+    if argc <= 1 {
         return usage(true, 0).0;
     }
     let ret = if c_str_eq(&argv[1], "index") {
@@ -106,23 +106,29 @@ pub fn usage_getref(to_stdout: bool) -> (i32, String) {
 }
 
 pub fn main_getref_write<W: Write>(argv: &[String], writer: &mut W) -> (i32, String) {
-    if argv.len() == 1 {
+    let Some(path) = argv.get(1) else {
         return usage_getref(false);
-    }
-    let Some(l2b) = l2b_load(&argv[1]) else {
-        kom_panic("main_getref", "failed to load the long-2bit reference.");
+    };
+    let Some(l2b) = l2b_load(path) else {
+        return (
+            1,
+            format!("[ERROR] failed to load the long-2bit reference '{path}'\n"),
+        );
     };
     for (i, ctg) in l2b.ctg.iter().take(l2b.n_ctg as usize).enumerate() {
-        if writeln!(writer, ">{}", ctg.name).is_err() {
-            return (1, String::new());
+        if let Err(error) = writeln!(writer, ">{}", ctg.name) {
+            return (1, format!("[ERROR] failed to write reference: {error}\n"));
         }
         let mut seq = vec![0u8; ctg.len as usize];
         l2b_getseq(&l2b, i as i64, 0, ctg.len as i64, &mut seq);
         for base in &mut seq {
             *base = b"ACGTN"[*base as usize];
         }
-        if writer.write_all(&seq).is_err() || writer.write_all(b"\n").is_err() {
-            return (1, String::new());
+        if let Err(error) = writer
+            .write_all(&seq)
+            .and_then(|()| writer.write_all(b"\n"))
+        {
+            return (1, format!("[ERROR] failed to write reference: {error}\n"));
         }
     }
     (0, String::new())
@@ -157,6 +163,25 @@ pub fn usage_bench(to_stdout: bool, intv: i32) -> (i32, String) {
 
 /// Original C global function `main_bench` from `minibwa/main.c:85`.
 pub fn main_bench(argv: &[String]) -> (i32, String, String) {
+    let mut values = Vec::new();
+    match main_bench_write(argv, &mut values) {
+        Ok((ret, out, err)) => {
+            let mut text = String::from_utf8_lossy(&values).into_owned();
+            text.push_str(&out);
+            (ret, text, err)
+        }
+        Err(error) => (1, String::new(), format!("ERROR: {error}\n")),
+    }
+}
+
+/// `bench`, writing the `-p` values to `values` as they are computed.
+///
+/// Returns the status, any other stdout text (usage), and the stderr text.
+/// Failures to write `values` are returned as errors.
+pub fn main_bench_write(
+    argv: &[String],
+    values: &mut dyn Write,
+) -> io::Result<(i32, String, String)> {
     let long_opts = [ko_longopt_t {
         name: Some("help".into()),
         has_arg: 0,
@@ -194,27 +219,47 @@ pub fn main_bench(argv: &[String]) -> (i32, String, String) {
             } else if c_str_eq(arg, "msa") {
                 mb_bench_type_t::MB_BENCH_MSA
             } else {
-                kom_panic("main_bench", "unknown type")
+                return Ok((
+                    1,
+                    String::new(),
+                    format!("[ERROR] unknown benchmark type '{arg}'\n"),
+                ));
             };
         } else if c == 901 {
             let (ret, out) = usage_bench(true, intv);
-            return (ret, out, String::new());
+            return Ok((ret, out, String::new()));
         }
     }
     if argc - o.ind < 1 {
         let (ret, err) = usage_bench(false, intv);
-        return (ret, String::new(), err);
+        return Ok((ret, String::new(), err));
     }
-    let Some(bwt) = mb_bwt_load(&args[o.ind as usize]) else {
-        #[cfg(unix)]
-        unsafe {
-            libc::signal(libc::SIGSEGV, libc::SIG_DFL);
-            libc::raise(libc::SIGSEGV);
-        }
-        std::process::abort();
+    let path = &args[o.ind as usize];
+    let Some(bwt) = mb_bwt_load(path) else {
+        return Ok((
+            1,
+            String::new(),
+            format!("[ERROR] failed to load BWT '{path}'\n"),
+        ));
     };
+    if n > 0 && bwt.seq_len == 0 {
+        return Ok((1, String::new(), format!("[ERROR] empty BWT '{path}'\n")));
+    }
+    if n > 0 && type_ != mb_bench_type_t::MB_BENCH_2A && bwt.sa.is_empty() {
+        return Ok((
+            1,
+            String::new(),
+            format!("[ERROR] BWT '{path}' has no sampled suffix array\n"),
+        ));
+    }
+    if n > 0 && type_ == mb_bench_type_t::MB_BENCH_MSA && intv < 0 {
+        return Ok((
+            1,
+            String::new(),
+            "[ERROR] benchmark interval size must be nonnegative\n".to_string(),
+        ));
+    }
     let t = kom_cputime();
-    let mut out = String::new();
     if type_ == mb_bench_type_t::MB_BENCH_2A {
         for _ in 0..n {
             let k = kom_splitmix64(&mut x) % bwt.seq_len;
@@ -224,7 +269,7 @@ pub fn main_bench(argv: &[String]) -> (i32, String, String) {
             mb_bwt_rank2a(&bwt, k, l, &mut cntk, &mut cntl);
             cs = cs.wrapping_mul(cntk[1]).wrapping_add(cntl[0]);
             if print_val != 0 {
-                out.push_str(&format!("{}\n", cntk[1]));
+                writeln!(values, "{}", cntk[1] as i64)?;
             }
         }
     } else if type_ == mb_bench_type_t::MB_BENCH_SA {
@@ -233,17 +278,13 @@ pub fn main_bench(argv: &[String]) -> (i32, String, String) {
             let s = mb_bwt_sa(&bwt, k);
             cs = cs.wrapping_mul(0xbf58476d1ce4e5b9) ^ s;
             if print_val != 0 {
-                out.push_str(&format!("{s}\n"));
+                writeln!(values, "{}", s as i64)?;
             }
         }
     } else {
         for _ in 0..n {
             let k = kom_splitmix64(&mut x) % bwt.seq_len;
-            let l = if k + (intv as u64) < bwt.seq_len {
-                k + intv as u64
-            } else {
-                bwt.seq_len
-            };
+            let l = k.saturating_add(intv as u64).min(bwt.seq_len);
             let mut xor = 0u64;
             if use_single != 0 {
                 for j in k..l {
@@ -259,13 +300,13 @@ pub fn main_bench(argv: &[String]) -> (i32, String, String) {
             }
             cs = cs.wrapping_mul(0xbf58476d1ce4e5b9) ^ xor;
             if print_val != 0 {
-                out.push_str(&format!("{xor}\n"));
+                writeln!(values, "{}", xor as i64)?;
             }
         }
     }
     mb_bwt_destroy(Some(bwt));
     let err = format!("checksum = {cs:x}\nt = {:.3}\n", kom_cputime() - t);
-    (0, out, err)
+    Ok((0, String::new(), err))
 }
 
 #[cfg(test)]
@@ -332,5 +373,31 @@ mod tests {
         assert_eq!(ret, 0);
         assert!(out.starts_with("Usage: minibwa bench [options] <in.mbw>\n"));
         assert!(err.is_empty());
+    }
+
+    #[test]
+    fn bench_reports_empty_bwt_and_missing_suffix_samples() {
+        let path = std::env::temp_dir().join(format!(
+            "minibwa_rs_bench_without_sa_{}.mbw",
+            std::process::id()
+        ));
+        let args = [
+            "bench".into(),
+            "-b".into(),
+            "sa".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        for (raw, primary, diagnostic) in [
+            (&b""[..], 0, "empty BWT"),
+            (&[0u8, 1][..], 1, "no sampled suffix array"),
+        ] {
+            let bwt = crate::bwt::mb_bwt_init_from_raw(1, raw, raw.len() as u64, primary);
+            assert_eq!(crate::bwt::mb_bwt_save(&path, &bwt), 0);
+            let (ret, out, err) = main_bench(&args);
+            assert_eq!(ret, 1);
+            assert!(out.is_empty());
+            assert!(err.contains(diagnostic), "diagnostic: {err}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

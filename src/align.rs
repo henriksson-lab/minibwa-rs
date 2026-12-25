@@ -129,7 +129,13 @@ pub fn mm_test_zdrop(
     }
     let q_len = pos[1][1] - pos[1][0];
     let t_len = pos[0][1] - pos[0][0];
-    if is_sr == 0 && max_zdrop > opt.zdrop_inv && q_len < opt.max_gap && t_len < opt.max_gap {
+    if is_sr == 0
+        && max_zdrop > opt.zdrop_inv
+        && pos[0][0] >= 0
+        && pos[1][0] >= 0
+        && q_len < opt.max_gap
+        && t_len < opt.max_gap
+    {
         let mut qseq2 = vec![0u8; q_len as usize];
         for i in 0..q_len as usize {
             let c = qseq[pos[1][1] as usize - i - 1];
@@ -147,7 +153,8 @@ pub fn mm_test_zdrop(
             &mut q_off,
             &mut t_off,
         );
-        if score >= opt.min_chain_score * opt.a && score >= opt.min_dp_max * opt.a {
+        let min_score = i64::from(opt.min_chain_score.max(opt.min_dp_max)) * i64::from(opt.a);
+        if i64::from(score) >= min_score {
             return 2;
         }
     }
@@ -269,7 +276,6 @@ pub fn mb_fix_cigar(
             }
         }
         p.set_cigar_from_vec(new_cigar);
-        p.cap = p.cap.max(p.n_cigar as u32);
     }
     if p.n_cigar > 0
         && ((p.cigar()[0] & 0xf) == MB_CIGAR_INS || (p.cigar()[0] & 0xf) == MB_CIGAR_DEL)
@@ -381,9 +387,12 @@ pub fn mm_update_cigar_eqx(r: &mut mb_hit_t, qseq: &[u8], tseq: &[u8]) {
         }
     }
     p.set_cigar_from_vec(new_cigar);
-    p.cap = p.cap.max(p.n_cigar as u32);
 }
 
+/// Recompute statistics for a CIGAR consisting of match, insertion and deletion runs.
+/// An inconsistent CIGAR, sequence length or score matrix leaves the hit unchanged.
+/// Unknown symbols receive the ambiguity score. Sequence tags require symbols 0 through 4.
+///
 /// Original C global function `mb_update_extra` from `minibwa/align.c:218`.
 pub fn mb_update_extra(
     km: (),
@@ -396,7 +405,32 @@ pub fn mb_update_extra(
     opt_flag: u64,
     log_gap: i32,
 ) {
-    if r.p.is_none() {
+    let Some(p) = r.p.as_ref() else {
+        return;
+    };
+    let Some(mat) = mat.get(..25) else {
+        return;
+    };
+    let mut query_span = 0u64;
+    let mut target_span = 0u64;
+    for &run in p.cigar() {
+        let len = u64::from(run >> 4);
+        match run & 0xf {
+            MB_CIGAR_MATCH => {
+                query_span += len;
+                target_span += len;
+            }
+            MB_CIGAR_INS => query_span += len,
+            MB_CIGAR_DEL => target_span += len,
+            _ => return,
+        }
+    }
+    if query_span > qseq.len() as u64
+        || target_span > tseq.len() as u64
+        || query_span + target_span > i32::MAX as u64
+        || i64::from(r.qe) - i64::from(r.qs) != query_span as i64
+        || r.te.checked_sub(r.ts) != Some(target_span as i64)
+    {
         return;
     }
     let mut qshift = 0;
@@ -410,30 +444,27 @@ pub fn mb_update_extra(
     let mut max = 0.0f64;
     r.blen = 0;
     r.mlen = 0;
+    let mut valid_bases = true;
     {
         let p = r.p.as_mut().unwrap();
         let mut total_n_ambi = 0u32;
-        let n_cigar = p.n_cigar.max(0) as usize;
-        let cigar = p.cigar().as_ptr();
-        for k in 0..n_cigar {
-            let cg = unsafe { *cigar.add(k) };
+        for &cg in p.cigar() {
             let op = cg & 0xf;
             let len = (cg >> 4) as usize;
             if op == MB_CIGAR_MATCH {
                 let mut n_ambi = 0i32;
                 let mut n_diff = 0i32;
-                let qptr = unsafe { qseq.as_ptr().add(qoff) };
-                let tptr = unsafe { tseq.as_ptr().add(toff) };
-                let mat_ptr = mat.as_ptr();
-                for l in 0..len {
-                    let cq = unsafe { *qptr.add(l) } as usize;
-                    let ct = unsafe { *tptr.add(l) } as usize;
+                let query = &qseq[qoff..qoff + len];
+                let target = &tseq[toff..toff + len];
+                for (&cq, &ct) in query.iter().zip(target) {
+                    let score = mat[usize::from(ct.min(4)) * 5 + usize::from(cq.min(4))];
+                    valid_bases &= cq <= 4 && ct <= 4;
                     if ct > 3 || cq > 3 {
                         n_ambi += 1;
-                    } else if unsafe { *mat_ptr.add(ct * 5 + cq) } < 0 {
+                    } else if ct != cq && score < 0 {
                         n_diff += 1;
                     }
-                    s += unsafe { *mat_ptr.add(ct * 5 + cq) } as f64;
+                    s += f64::from(score);
                     if s < 0.0 {
                         s = 0.0;
                     } else if max < s {
@@ -447,11 +478,9 @@ pub fn mb_update_extra(
                 qoff += len;
             } else if op == MB_CIGAR_INS {
                 let mut n_ambi = 0i32;
-                let qptr = unsafe { qseq.as_ptr().add(qoff) };
-                for l in 0..len {
-                    if unsafe { *qptr.add(l) } > 3 {
-                        n_ambi += 1;
-                    }
+                for &base in &qseq[qoff..qoff + len] {
+                    valid_bases &= base <= 4;
+                    n_ambi += i32::from(base > 3);
                 }
                 r.blen += len as i32 - n_ambi;
                 total_n_ambi += n_ambi as u32;
@@ -466,11 +495,9 @@ pub fn mb_update_extra(
                 qoff += len;
             } else if op == MB_CIGAR_DEL {
                 let mut n_ambi = 0i32;
-                let tptr = unsafe { tseq.as_ptr().add(toff) };
-                for l in 0..len {
-                    if unsafe { *tptr.add(l) } > 3 {
-                        n_ambi += 1;
-                    }
+                for &base in &tseq[toff..toff + len] {
+                    valid_bases &= base <= 4;
+                    n_ambi += i32::from(base > 3);
                 }
                 r.blen += len as i32 - n_ambi;
                 total_n_ambi += n_ambi as u32;
@@ -486,19 +513,20 @@ pub fn mb_update_extra(
             }
         }
         p.add_n_ambi(total_n_ambi);
-        p.dp_max0 = (max + 0.499) as i32;
-        p.dp_max = p.dp_max0;
+        p.header_mut().dp_max0 = (max + 0.499) as i32;
+        p.header_mut().dp_max = p.dp_max0;
     }
     debug_assert_eq!(qoff as i32, r.qe - r.qs);
     debug_assert_eq!(toff as i32, (r.te - r.ts) as i32);
     if (opt_flag & crate::options::MB_F_EQX) != 0 {
         mm_update_cigar_eqx(r, qseq, tseq);
     }
-    if (opt_flag
-        & (crate::options::MB_F_WRITE_DS
-            | crate::options::MB_F_WRITE_CS
-            | crate::options::MB_F_WRITE_MD))
-        != 0
+    if valid_bases
+        && (opt_flag
+            & (crate::options::MB_F_WRITE_DS
+                | crate::options::MB_F_WRITE_CS
+                | crate::options::MB_F_WRITE_MD))
+            != 0
     {
         let mut s = crate::kommon::kstring_t {
             m: 256,
@@ -598,20 +626,18 @@ pub fn mb_min_int32(a: i32, b: i32) -> i32 {
 
 /// Original C static function `max_bw_from_mm` from `minibwa/align.c:320`.
 pub fn max_bw_from_mm(opt: &mb_opt_t, mm: i32) -> i32 {
-    let x = mm * (opt.a + opt.b);
-    let mut max2 = 0;
-    let mut max1 = 0;
-    if x >= opt.q + opt.e {
-        max1 = (x - opt.q + opt.e - 1) / opt.e;
-    }
-    if x >= opt.q2 + opt.e2 {
-        max2 = (x - opt.q2 + opt.e2 - 1) / opt.e2;
-    }
-    if max1 > max2 {
-        max1
-    } else {
-        max2
-    }
+    let x = i64::from(mm) * (i64::from(opt.a) + i64::from(opt.b));
+    let band = |q: i32, e: i32| {
+        let (q, e) = (i64::from(q), i64::from(e));
+        if e > 0 && x >= q + e {
+            (x - q + e - 1) / e
+        } else {
+            0
+        }
+    };
+    band(opt.q, opt.e)
+        .max(band(opt.q2, opt.e2))
+        .min(i64::from(i32::MAX)) as i32
 }
 
 /// Original C static function `mb_align_pair` from `minibwa/align.c:328`.
@@ -652,7 +678,7 @@ pub fn mb_align_pair(
         if n_mm <= 1 {
             ez.mqe = ez.score;
             ez.mqe_t = qlen - 1;
-            if ez.mqe + end_bonus >= ez.max as i32 {
+            if i64::from(ez.mqe) + i64::from(end_bonus) >= i64::from(ez.max) {
                 ez.reach_end = 1;
                 ksw_push_cigar(
                     km,
@@ -666,7 +692,8 @@ pub fn mb_align_pair(
             }
         }
     } else if qlen == tlen && (ksw_flag & KSW_EZ_EXTZ_ONLY) == 0 {
-        let max_gapped_score = (qlen - 2) * opt.a - 2 * (opt.q + opt.e);
+        let max_gapped_score =
+            (i64::from(qlen) - 2) * i64::from(opt.a) - 2 * (i64::from(opt.q) + i64::from(opt.e));
         ksw_reset_extz(ez);
         ez.score = 0;
         n_mm = 0;
@@ -675,7 +702,7 @@ pub fn mb_align_pair(
             ez.score += sc;
             n_mm += (tseq[j] > 3 || qseq[j] > 3 || sc < 0) as i32;
         }
-        if n_mm <= 3 || ez.score > max_gapped_score {
+        if n_mm <= 3 || i64::from(ez.score) > max_gapped_score {
             ksw_push_cigar(
                 km,
                 &mut ez.n_cigar,
@@ -690,9 +717,7 @@ pub fn mb_align_pair(
 
     if n_mm >= 0 && mb_min_int32(qlen, tlen) < MAX_BW_ADJ_LEN {
         let max_bw = max_bw_from_mm(opt, n_mm);
-        if w > max_bw + 4 {
-            w = max_bw + 4;
-        }
+        w = w.min(max_bw.saturating_add(4));
     }
     if opt.max_sw_mat > 0 && (tlen as i64) * (qlen as i64) > opt.max_sw_mat {
         ksw_reset_extz(ez);
@@ -709,7 +734,7 @@ pub fn mb_align_pair(
             opt.q as i8,
             opt.e as i8,
             w,
-            zdrop * opt.a,
+            zdrop.saturating_mul(opt.a),
             end_bonus,
             ksw_flag,
             ez,
@@ -728,7 +753,7 @@ pub fn mb_align_pair(
             opt.q2 as i8,
             opt.e2 as i8,
             w,
-            zdrop * opt.a,
+            zdrop.saturating_mul(opt.a),
             end_bonus,
             ksw_flag,
             ez,
@@ -958,6 +983,7 @@ pub fn mm_fix_bad_ends(
     }
     let mut l = a[r.as_ as usize].len;
     let mut m = l;
+    let length_limit = i64::from(bw) * 2;
     for i in r.as_ + 1..r.as_ + r.cnt - 1 {
         let idx = i as usize;
         if (a[idx].flag & MB_SEED_LONG_JOIN) != 0 {
@@ -972,7 +998,7 @@ pub fn mm_fix_bad_ends(
         }
         l += min;
         m += min.min(a[idx].len);
-        if l >= bw << 1 || (m >= min_match && m >= bw) || m >= r.mlen >> 1 {
+        if i64::from(l) >= length_limit || (m >= min_match && m >= bw) || m >= r.mlen >> 1 {
             break;
         }
     }
@@ -994,7 +1020,7 @@ pub fn mm_fix_bad_ends(
         }
         l += min;
         m += min.min(a[idx].len);
-        if l >= bw << 1 || (m >= min_match && m >= bw) || m >= r.mlen >> 1 {
+        if i64::from(l) >= length_limit || (m >= min_match && m >= bw) || m >= r.mlen >> 1 {
             break;
         }
         i -= 1;
@@ -1036,6 +1062,17 @@ pub fn mb_max_stretch(r: &mb_hit_t, a: &[mb_anchor_t], as_: &mut i32, cnt: &mut 
     }
     *as_ = max_i;
     *cnt = max_len;
+}
+
+fn reference_flank_len(read_flank: i32, available: i64, opt: &mb_opt_t) -> i64 {
+    let len = i64::from(read_flank);
+    let excess = len * i64::from(opt.a) - i64::from(opt.q);
+    let len = if excess > 0 {
+        len + excess / i64::from(opt.e)
+    } else {
+        len
+    };
+    len.min(i64::from(opt.max_gap)).min(available)
 }
 
 /// Original C static function `mb_align1` from `minibwa/align.c:546`.
@@ -1089,7 +1126,14 @@ pub fn mb_align1(
     if is_sr != 0 {
         mb_max_stretch(r, a, &mut as1, &mut cnt1);
     } else {
-        mm_fix_bad_ends(r, a, opt.bw, opt.min_chain_score * 2, &mut as1, &mut cnt1);
+        mm_fix_bad_ends(
+            r,
+            a,
+            opt.bw,
+            opt.min_chain_score.saturating_mul(2),
+            &mut as1,
+            &mut cnt1,
+        );
         mm_filter_bad_seeds(km, as1, cnt1, a, 10, 40, opt.max_gap >> 1, 10);
         mm_filter_bad_seeds_alt(km, as1, cnt1, a, 30, opt.max_gap >> 1);
     }
@@ -1102,7 +1146,9 @@ pub fn mb_align1(
     let mut qs = first.qpos + 1 - first.len + mb_min_int32(first.len >> 1, max_back);
     let te_seed = last.tpos + 1 - mb_min_int32(last.len >> 1, max_back) as i64;
     let qe_seed = last.qpos + 1 - mb_min_int32(last.len >> 1, max_back);
-    if te_seed <= ts || qe_seed <= qs || qs < 0 || qe_seed > qlen {
+    // Both trims can meet at the midpoint of a short even-length anchor.
+    // Extension still uses the available sequence on either side.
+    if te_seed < ts || qe_seed < qs || qs < 0 || qe_seed > qlen {
         return;
     }
     if (KOM_DBG_FLAG.load(Ordering::Relaxed) & MB_DBG_AN_POS) != 0 {
@@ -1129,16 +1175,17 @@ pub fn mb_align1(
     let (ts0, qs0, te0, qe0) = if is_sr != 0 {
         let qs0 = 0;
         let qe0 = qlen;
-        let mut l = qs as i64;
-        if l as i32 * opt.a + opt.end_bonus > opt.q {
-            l += ((l as i32 * opt.a + opt.end_bonus - opt.q) / opt.e) as i64;
-        }
-        let ts0 = (ts - l).max(0);
-        let mut l = (qlen - qe_seed) as i64;
-        if l as i32 * opt.a + opt.end_bonus > opt.q {
-            l += ((l as i32 * opt.a + opt.end_bonus - opt.q) / opt.e) as i64;
-        }
-        let te0 = (te_seed + l).min(ctg_len);
+        let extension_len = |flank: i32| {
+            let len = i64::from(flank);
+            let excess = len * i64::from(opt.a) + i64::from(opt.end_bonus) - i64::from(opt.q);
+            if excess > 0 {
+                len + excess / i64::from(opt.e)
+            } else {
+                len
+            }
+        };
+        let ts0 = (ts - extension_len(qs)).max(0);
+        let te0 = (te_seed + extension_len(qlen - qe_seed)).min(ctg_len);
         (ts0, qs0, te0, qe0)
     } else {
         let mut ts0 = a[r.as_ as usize].tpos + 1 - a[r.as_ as usize].len as i64;
@@ -1149,14 +1196,10 @@ pub fn mb_align1(
         let mut ts1_tmp = 0i64;
         let mut qs1_tmp = 0i32;
         if qs > 0 && ts > 0 {
-            let mut l = qs.min(opt.max_gap);
-            qs1_tmp = qs1_tmp.max(qs - l);
+            let read_flank = qs.min(opt.max_gap);
+            qs1_tmp = qs1_tmp.max(qs - read_flank);
             qs0 = qs0.min(qs1_tmp);
-            if l * opt.a > opt.q {
-                l += (l * opt.a - opt.q) / opt.e;
-            }
-            l = l.min(opt.max_gap).min(ts as i32);
-            ts1_tmp = ts1_tmp.max(ts - l as i64);
+            ts1_tmp = ts1_tmp.max(ts - reference_flank_len(read_flank, ts, opt));
             ts0 = ts0.min(ts1_tmp).min(ts);
         } else {
             ts0 = ts;
@@ -1168,14 +1211,11 @@ pub fn mb_align1(
         let mut te1_tmp = ctg_len;
         let mut qe1_tmp = qlen;
         if qe_seed < qlen && te_seed < ctg_len {
-            let mut l = (qlen - qe_seed).min(opt.max_gap);
-            qe1_tmp = qe1_tmp.min(qe_seed + l);
+            let read_flank = (qlen - qe_seed).min(opt.max_gap);
+            qe1_tmp = qe1_tmp.min(qe_seed + read_flank);
             qe0 = qe0.max(qe1_tmp);
-            if l * opt.a > opt.q {
-                l += (l * opt.a - opt.q) / opt.e;
-            }
-            l = l.min(opt.max_gap).min((ctg_len - te_seed) as i32);
-            te1_tmp = te1_tmp.min(te_seed + l as i64);
+            te1_tmp =
+                te1_tmp.min(te_seed + reference_flank_len(read_flank, ctg_len - te_seed, opt));
             te0 = te0.max(te1_tmp);
         } else {
             te0 = te_seed;
@@ -1216,7 +1256,7 @@ pub fn mb_align1(
             if ez.n_cigar > 0 {
                 mb_append_cigar(r, ez.n_cigar as u32, &ez.cigar);
                 if let Some(p) = r.p.as_mut() {
-                    p.dp_score += if ez.reach_end != 0 {
+                    p.header_mut().dp_score += if ez.reach_end != 0 {
                         ez.mqe
                     } else {
                         ez.max as i32
@@ -1256,7 +1296,7 @@ pub fn mb_align1(
         let cigar0 = ((te - ts) as u32) << 4 | MB_CIGAR_MATCH;
         mb_append_cigar(r, 1, &[cigar0]);
         if let Some(p) = r.p.as_mut() {
-            p.dp_score += opt.a * (te - ts) as i32;
+            p.header_mut().dp_score += opt.a * (te - ts) as i32;
         }
         ts = te;
         qs = qe;
@@ -1366,7 +1406,7 @@ pub fn mb_align1(
                     j -= 1;
                 }
                 dropped = 1;
-                r.p.as_mut().unwrap().dp_score += ez.max as i32;
+                r.p.as_mut().unwrap().header_mut().dp_score += ez.max as i32;
                 te1 = ts + ez.max_t as i64 + 1;
                 qe1 = qs + ez.max_q + 1;
                 let mut blen = 0;
@@ -1379,13 +1419,13 @@ pub fn mb_align1(
                 }
                 break;
             } else if let Some(p) = r.p.as_mut() {
-                p.dp_score += ez.score;
+                p.header_mut().dp_score += ez.score;
             }
             if d1 > 0 {
                 let cigar0 = (d1 as u32) << 4 | MB_CIGAR_MATCH;
                 mb_append_cigar(r, 1, &[cigar0]);
                 if let Some(p) = r.p.as_mut() {
-                    p.dp_score += opt.a * d1 as i32;
+                    p.header_mut().dp_score += opt.a * d1 as i32;
                 }
                 ts = te1;
                 qs = qe1;
@@ -1416,7 +1456,7 @@ pub fn mb_align1(
         if ez.n_cigar > 0 {
             mb_append_cigar(r, ez.n_cigar as u32, &ez.cigar);
             if let Some(p) = r.p.as_mut() {
-                p.dp_score += if ez.reach_end != 0 {
+                p.header_mut().dp_score += if ez.reach_end != 0 {
                     ez.mqe
                 } else {
                     ez.max as i32
@@ -1499,11 +1539,15 @@ pub fn mb_align1_inv(
     } else {
         r2.qs - r1.qe
     };
-    let tl = (r2.ts - r1.te) as i32;
-    if ql < opt.min_chain_score || ql > opt.max_gap || tl < opt.min_chain_score || tl > opt.max_gap
+    let tl = r2.ts - r1.te;
+    if ql < opt.min_chain_score
+        || ql > opt.max_gap
+        || tl < i64::from(opt.min_chain_score)
+        || tl > i64::from(opt.max_gap)
     {
         return 0;
     }
+    let tl = tl as i32;
     tseq.clear();
     tseq.resize(tl as usize, 0);
     if r1.rev() == 0 {
@@ -1534,7 +1578,7 @@ pub fn mb_align1_inv(
     let score = ksw_ll_i16(&qp, tl, tseq, opt.q, opt.e, &mut q_off, &mut t_off);
     mb_seq_rev(ql as u32, qseq);
     mb_seq_rev(tl as u32, tseq);
-    if score < opt.min_dp_max * opt.a {
+    if i64::from(score) < i64::from(opt.min_dp_max) * i64::from(opt.a) {
         return 0;
     }
     q_off = ql - (q_off + 1);
@@ -1558,7 +1602,7 @@ pub fn mb_align1_inv(
     }
     mb_append_cigar(r_inv, ez.n_cigar as u32, &ez.cigar);
     if let Some(p) = r_inv.p.as_mut() {
-        p.dp_score = ez.max as i32;
+        p.header_mut().dp_score = ez.max as i32;
     }
     r_inv.id = -1;
     r_inv.parent = MB_PARENT_UNSET;
@@ -1697,7 +1741,7 @@ pub fn mb_update_dp_max(qlen: i32, n_regs: i32, regs: &mut [mb_hit_t], frac: f64
         if dp_max < 0 {
             dp_max = 0;
         }
-        regs[i].p.as_mut().unwrap().dp_max = dp_max;
+        regs[i].p.as_mut().unwrap().header_mut().dp_max = dp_max;
     }
 }
 
@@ -1818,6 +1862,23 @@ mod tests {
     use crate::map_algo::mb_idx_t;
     use crate::options::{mb_opt_init, mb_opt_t};
     use crate::pe::mb_extra_t;
+
+    #[test]
+    fn reference_flank_length_accepts_large_contig_distances() {
+        let opt = mb_opt_t {
+            a: 2,
+            q: 12,
+            e: 2,
+            max_gap: 500,
+            ..Default::default()
+        };
+        assert_eq!(reference_flank_len(100, i64::from(i32::MAX) + 1, &opt), 194);
+        assert_eq!(reference_flank_len(100, 25, &opt), 25);
+        assert_eq!(
+            reference_flank_len(i32::MAX, i64::from(i32::MAX) + 1, &opt),
+            500
+        );
+    }
 
     #[test]
     fn cigar_constants_match_public_header() {
@@ -2120,6 +2181,19 @@ mod tests {
                 1 << 4 | MB_CIGAR_X_MISMATCH,
             ]
         );
+    }
+
+    #[test]
+    fn update_extra_leaves_hit_unchanged_when_sequence_is_truncated() {
+        let mut hit = mb_hit_t {
+            qe: 5,
+            te: 5,
+            p: Some(mb_extra_t::default().with_cigar(&[5 << 4 | MB_CIGAR_MATCH])),
+            ..Default::default()
+        };
+        let original = hit.clone();
+        mb_update_extra((), &mut hit, &[0; 4], &[0; 5], &[1; 25], 12, 2, 0, 0);
+        assert_eq!(hit, original);
     }
 
     #[test]
@@ -2485,11 +2559,7 @@ mod tests {
     }
 
     #[test]
-    fn align_skeleton_aligns_seed_hit_on_in_memory_reference() {
-        let mut opt = mb_opt_t::default();
-        mb_opt_init(&mut opt);
-        opt.min_chain_score = 1;
-        opt.min_dp_max = 1;
+    fn align_skeleton_extends_even_seed_in_short_and_long_read_modes() {
         let mi = mb_idx_t {
             is_meth: 0,
             l2b: l2b_t {
@@ -2507,43 +2577,47 @@ mod tests {
             bwt: mb_bwt_init(),
         };
         let qseq = vec![0u8; 12];
-        let mut regs = vec![mb_hit_t {
-            as_: 0,
-            cnt: 1,
-            score: 8,
-            score0: 8,
-            mlen: 8,
-            blen: 8,
-            ..Default::default()
-        }];
-        let mut anchors = vec![mb_anchor_t {
-            sid: 0,
-            len: 8,
-            qpos: 7,
-            tpos: 7,
-            ..Default::default()
-        }];
-        let mut n_regs = regs.len() as i32;
-        mb_align_skeleton(
-            (),
-            &opt,
-            &mi,
-            qseq.len() as i32,
-            &qseq,
-            l2b_meth_t::L2B_METH_NONE,
-            &mut n_regs,
-            &mut regs,
-            &mut anchors,
-        );
-        assert_eq!(n_regs, 1);
-        assert_eq!(
-            (regs[0].qs, regs[0].qe, regs[0].ts, regs[0].te),
-            (0, 12, 0, 12)
-        );
-        assert_eq!(regs[0].p.as_ref().unwrap().n_cigar, 1);
-        assert_eq!(
-            regs[0].p.as_ref().unwrap().cigar()[0],
-            12 << 4 | MB_CIGAR_MATCH
-        );
+        for preset in ["sr", "lr"] {
+            let mut opt = mb_opt_t::default();
+            assert_eq!(crate::options::mb_opt_preset(&mut opt, preset), 0);
+            opt.min_chain_score = 1;
+            opt.min_dp_max = 1;
+            let mut regs = vec![mb_hit_t {
+                as_: 0,
+                cnt: 1,
+                score: 8,
+                score0: 8,
+                mlen: 8,
+                blen: 8,
+                ..Default::default()
+            }];
+            let mut anchors = vec![mb_anchor_t {
+                sid: 0,
+                len: 8,
+                qpos: 7,
+                tpos: 7,
+                ..Default::default()
+            }];
+            let mut n_regs = regs.len() as i32;
+            mb_align_skeleton(
+                (),
+                &opt,
+                &mi,
+                qseq.len() as i32,
+                &qseq,
+                l2b_meth_t::L2B_METH_NONE,
+                &mut n_regs,
+                &mut regs,
+                &mut anchors,
+            );
+            assert_eq!(n_regs, 1, "{preset}");
+            assert_eq!(
+                (regs[0].qs, regs[0].qe, regs[0].ts, regs[0].te),
+                (0, 12, 0, 12),
+                "{preset}"
+            );
+            let extra = regs[0].p.as_ref().expect(preset);
+            assert_eq!(extra.cigar(), &[12 << 4 | MB_CIGAR_MATCH], "{preset}");
+        }
     }
 }

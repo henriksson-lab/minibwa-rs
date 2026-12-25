@@ -71,12 +71,36 @@ pub fn mb_seed_intv(
 }
 
 /// Original C global function `mb_seed_intv_batch` from `minibwa/seed.c:56`.
-pub fn mb_seed_intv_batch(
+///
+/// # Safety
+///
+/// `min_len` must be positive and the first `n_seq` entries of `len`, `seq`
+/// and `v` must exist. Each query pointer must be readable for its entire
+/// nonnegative declared length. The query and output storage must remain
+/// valid and must not overlap throughout the call.
+pub unsafe fn mb_seed_intv_batch(
     km: (),
     bwt: &mb_bwt_t,
     n_seq: i32,
     len: &[i32],
     seq: &[*const u8],
+    min_len: i32,
+    max_sub_occ: i32,
+    v: &mut [mb_sai_v],
+) {
+    // SAFETY: the caller supplies the lengths and coverage for each pointer.
+    unsafe { seed_intv_batch_with(km, bwt, n_seq, len, |i| seq[i], min_len, max_sub_occ, v) };
+}
+
+/// # Safety
+///
+/// As for [`mb_seed_intv_batch`], with `query_ptr(i)` supplying the pointer.
+pub(crate) unsafe fn seed_intv_batch_with(
+    km: (),
+    bwt: &mb_bwt_t,
+    n_seq: i32,
+    len: &[i32],
+    query_ptr: impl Fn(usize) -> *const u8,
     min_len: i32,
     max_sub_occ: i32,
     v: &mut [mb_sai_v],
@@ -98,7 +122,7 @@ pub fn mb_seed_intv_batch(
                 min_occ: 1,
                 st: 0,
                 en: len[j],
-                q: seq[j],
+                q: query_ptr(j),
                 v: unsafe { v_ptr.add(j) },
                 stage: 0,
                 x: 0,
@@ -107,7 +131,7 @@ pub fn mb_seed_intv_batch(
                 p: mb_sai_t::default(),
             });
         }
-        mb_bwt_smem_batch_ref_with_queue(km, bwt, (en - i) as i32, &mut s, v, &mut tq);
+        unsafe { mb_bwt_smem_batch_ref_with_queue(km, bwt, (en - i) as i32, &mut s, &mut tq) };
         i = en;
     }
 
@@ -126,7 +150,7 @@ pub fn mb_seed_intv_batch(
                 min_occ: v[i].a[j].size as i32 + 1,
                 st: st as i32,
                 en: en as i32,
-                q: seq[i],
+                q: query_ptr(i),
                 v: unsafe { v_ptr.add(i) },
                 stage: 0,
                 x: 0,
@@ -135,13 +159,15 @@ pub fn mb_seed_intv_batch(
                 p: mb_sai_t::default(),
             });
             if s.len() == MAX_BATCH_SIZE {
-                mb_bwt_smem_batch_ref_with_queue(km, bwt, s.len() as i32, &mut s, v, &mut tq);
+                unsafe {
+                    mb_bwt_smem_batch_ref_with_queue(km, bwt, s.len() as i32, &mut s, &mut tq)
+                };
                 s.clear();
             }
         }
     }
     if !s.is_empty() {
-        mb_bwt_smem_batch_ref_with_queue(km, bwt, s.len() as i32, &mut s, v, &mut tq);
+        unsafe { mb_bwt_smem_batch_ref_with_queue(km, bwt, s.len() as i32, &mut s, &mut tq) };
     }
     for vi in v.iter_mut().take(n_seq as usize) {
         vi.m = vi.a.capacity();
@@ -768,16 +794,18 @@ mod tests {
         let lens = seqs.iter().map(|s| s.len() as i32).collect::<Vec<_>>();
         let seq_refs = seqs.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
         let mut batch = vec![mb_sai_v::default(); seqs.len()];
-        mb_seed_intv_batch(
-            (),
-            &bwt,
-            seqs.len() as i32,
-            &lens,
-            &seq_refs,
-            19,
-            10,
-            &mut batch,
-        );
+        unsafe {
+            mb_seed_intv_batch(
+                (),
+                &bwt,
+                seqs.len() as i32,
+                &lens,
+                &seq_refs,
+                19,
+                10,
+                &mut batch,
+            );
+        }
         for i in 0..seqs.len() {
             let mut single = mb_sai_v::default();
             mb_seed_intv((), &bwt, lens[i], &seqs[i], 19, 10, &mut single);
@@ -854,7 +882,7 @@ mod tests {
         mb_seed_intv((), &bwt, lens[0], &seq, 19, 10, &mut single);
         let seq_refs = seqs.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
         let mut batch = vec![mb_sai_v::default()];
-        mb_seed_intv_batch((), &bwt, 1, &lens, &seq_refs, 19, 10, &mut batch);
+        unsafe { mb_seed_intv_batch((), &bwt, 1, &lens, &seq_refs, 19, 10, &mut batch) };
 
         let mut a = single.a[..single.n].to_vec();
         let mut b = batch[0].a[..batch[0].n].to_vec();

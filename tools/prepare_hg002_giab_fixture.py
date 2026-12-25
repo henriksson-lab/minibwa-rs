@@ -95,6 +95,9 @@ def concat_gzip(paths: list[Path], out: Path) -> None:
 
 
 def symlink_force(src: Path, dst: Path) -> None:
+    src = src.absolute()
+    if src == dst.absolute():
+        return
     dst.unlink(missing_ok=True)
     os.symlink(src, dst)
 

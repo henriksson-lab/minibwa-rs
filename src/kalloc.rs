@@ -4,10 +4,19 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::ptr;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct header_t {
     pub size: usize,
     pub ptr: *mut header_t,
+}
+
+impl Default for header_t {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            ptr: ptr::null_mut(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,8 +116,12 @@ pub unsafe fn kmalloc(km: Option<&mut kmem_t>, n_bytes: usize) -> *mut u8 {
         return ptr::null_mut();
     }
     let header = std::mem::size_of::<usize>();
-    let total = n_bytes + header;
-    let layout = Layout::from_size_align(total, std::mem::align_of::<usize>()).unwrap();
+    let Some(total) = n_bytes.checked_add(header) else {
+        return ptr::null_mut();
+    };
+    let Ok(layout) = Layout::from_size_align(total, std::mem::align_of::<usize>()) else {
+        return ptr::null_mut();
+    };
     let base = alloc(layout);
     if base.is_null() {
         return ptr::null_mut();
@@ -129,10 +142,16 @@ pub unsafe fn kcalloc(km: Option<&mut kmem_t>, count: usize, size: usize) -> *mu
     if size == 0 || count == 0 {
         return ptr::null_mut();
     }
-    let n_bytes = count * size;
+    let Some(n_bytes) = count.checked_mul(size) else {
+        return ptr::null_mut();
+    };
     let header = std::mem::size_of::<usize>();
-    let total = n_bytes + header;
-    let layout = Layout::from_size_align(total, std::mem::align_of::<usize>()).unwrap();
+    let Some(total) = n_bytes.checked_add(header) else {
+        return ptr::null_mut();
+    };
+    let Ok(layout) = Layout::from_size_align(total, std::mem::align_of::<usize>()) else {
+        return ptr::null_mut();
+    };
     let base = alloc_zeroed(layout);
     if base.is_null() {
         return ptr::null_mut();

@@ -5,38 +5,25 @@ use std::path::Path;
 #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
 use std::sync::Arc;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum U64Storage {
     Owned(Vec<u64>),
     #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
-    Mapped {
-        map: Arc<UnixMmap>,
-        byte_offset: usize,
-        len: usize,
-    },
+    Mapped(MappedU64),
+}
+
+/// An aligned word range checked against its mapping when constructed.
+#[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
+#[derive(Clone, Debug)]
+pub struct MappedU64 {
+    map: Arc<UnixMmap>,
+    byte_offset: usize,
+    len: usize,
 }
 
 impl Default for U64Storage {
     fn default() -> Self {
         Self::Owned(Vec::new())
-    }
-}
-
-impl Clone for U64Storage {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Owned(v) => Self::Owned(v.clone()),
-            #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
-            Self::Mapped {
-                map,
-                byte_offset,
-                len,
-            } => Self::Mapped {
-                map: Arc::clone(map),
-                byte_offset: *byte_offset,
-                len: *len,
-            },
-        }
     }
 }
 
@@ -76,12 +63,10 @@ impl U64Storage {
         match self {
             Self::Owned(v) => v.as_slice(),
             #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
-            Self::Mapped {
-                map,
-                byte_offset,
-                len,
-            } => unsafe {
-                std::slice::from_raw_parts(map.as_ptr().add(*byte_offset).cast::<u64>(), *len)
+            Self::Mapped(mapped) => unsafe {
+                // The constructor checks alignment and range. The Arc keeps the memory mapped.
+                let start = mapped.map.as_ptr().add(mapped.byte_offset).cast::<u64>();
+                std::slice::from_raw_parts(start, mapped.len)
             },
         }
     }
@@ -94,7 +79,7 @@ impl U64Storage {
         match self {
             Self::Owned(v) => v,
             #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
-            Self::Mapped { .. } => unreachable!(),
+            Self::Mapped(_) => unreachable!(),
         }
     }
 
@@ -108,7 +93,7 @@ impl U64Storage {
         match self {
             Self::Owned(v) => v.capacity(),
             #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
-            Self::Mapped { len, .. } => *len,
+            Self::Mapped(mapped) => mapped.len,
         }
     }
 
@@ -116,7 +101,7 @@ impl U64Storage {
     pub fn is_mapped(&self) -> bool {
         #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
         {
-            matches!(self, Self::Mapped { .. })
+            matches!(self, Self::Mapped(_))
         }
         #[cfg(not(all(unix, not(target_arch = "wasm32"), target_endian = "little")))]
         {
@@ -143,11 +128,11 @@ impl U64Storage {
         if byte_offset.checked_add(byte_len)? > map.len() {
             return None;
         }
-        Some(Self::Mapped {
+        Some(Self::Mapped(MappedU64 {
             map,
             byte_offset,
             len,
-        })
+        }))
     }
 }
 
@@ -228,8 +213,8 @@ pub fn mmap_file<P: AsRef<Path>>(path: P, preload: i32) -> Option<Arc<UnixMmap>>
     use std::os::fd::AsRawFd;
 
     let file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len() as usize;
-    if len == 0 {
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 || len > isize::MAX as usize {
         return None;
     }
     let ptr = unsafe {
@@ -243,6 +228,10 @@ pub fn mmap_file<P: AsRef<Path>>(path: P, preload: i32) -> Option<Arc<UnixMmap>>
         )
     };
     if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    if ptr.is_null() {
+        unsafe { libc::munmap(ptr, len) };
         return None;
     }
     let map = Arc::new(UnixMmap { ptr, len });
@@ -260,4 +249,24 @@ pub fn mmap_file<P: AsRef<Path>>(_path: P, _preload: i32) -> Option<()> {
 #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
 pub fn mapped_u64_slice(map: Arc<UnixMmap>, byte_offset: usize, len: usize) -> Option<U64Storage> {
     U64Storage::mapped(map, byte_offset, len)
+}
+
+#[cfg(all(test, unix, not(target_arch = "wasm32"), target_endian = "little"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_word_ranges_check_alignment_and_length_once() {
+        let map = mmap_file("minibwa/chrM-human.mbw", 0).unwrap();
+        assert!(mapped_u64_slice(Arc::clone(&map), 1, 1).is_none());
+        assert!(mapped_u64_slice(Arc::clone(&map), map.len(), 1).is_none());
+        assert!(mapped_u64_slice(Arc::clone(&map), 0, usize::MAX).is_none());
+        let mut words = mapped_u64_slice(Arc::clone(&map), 0, 1).unwrap();
+        let original = words.clone();
+        words.push(123);
+        assert!(original.is_mapped());
+        assert_eq!(original.len(), 1);
+        assert!(!words.is_mapped());
+        assert_eq!(words.as_slice(), &[original[0], 123]);
+    }
 }

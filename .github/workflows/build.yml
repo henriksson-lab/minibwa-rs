@@ -32,4 +32,4 @@ jobs:
         run: rustup default stable
 
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --all-targets --features bin

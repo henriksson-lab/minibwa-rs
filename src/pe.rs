@@ -1,6 +1,7 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
 use crate::align::{mb_append_cigar, mb_update_extra};
+use crate::diag::{diagln, Diag, LEVEL_MESSAGE};
 use crate::kommon::KOM_NT4_TABLE;
 use crate::ksw2::{
     ksw_extz_t, ksw_gen_nt4_mat, KSW_EZ_EXTZ_ONLY, KSW_EZ_GENERIC_SC, KSW_EZ_REV_CIGAR,
@@ -15,6 +16,7 @@ use crate::map_algo::{
 };
 use crate::mbpriv::{mb_is_sr_mode, mb_seq_rev, KOM_DBG_FLAG, MB_DBG_ALN_PE};
 use crate::options::{mb_opt_t, MB_F_METH, MB_F_PRIMARY5};
+use std::alloc::Layout;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
@@ -72,6 +74,10 @@ impl mb_extra_t {
     }
 }
 
+/// Owns an alignment header and its variable-length CIGAR and tag storage.
+///
+/// The header is readable through this pointer. Use the CIGAR methods to
+/// change lengths or grow the allocation.
 pub struct mb_extra_ptr_t {
     ptr: NonNull<mb_extra_t>,
 }
@@ -80,11 +86,21 @@ unsafe impl Send for mb_extra_ptr_t {}
 unsafe impl Sync for mb_extra_ptr_t {}
 
 impl mb_extra_ptr_t {
+    fn allocation_layout(cap: u32) -> Layout {
+        Layout::array::<u32>(cap as usize)
+            .and_then(|words| Layout::new::<mb_extra_t>().extend(words))
+            .map(|(layout, _)| layout.pad_to_align())
+            .expect("alignment storage capacity overflow")
+    }
+
+    /// Allocates room for at least one alignment word.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the capacity exceeds the platform's allocation size limit.
     pub fn new(cap: u32) -> Self {
         let cap = cap.max(1);
-        let size = std::mem::size_of::<mb_extra_t>() + cap as usize * std::mem::size_of::<u32>();
-        let align = std::mem::align_of::<mb_extra_t>();
-        let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+        let layout = Self::allocation_layout(cap);
         let raw = unsafe { std::alloc::alloc_zeroed(layout) as *mut mb_extra_t };
         if raw.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -98,20 +114,17 @@ impl mb_extra_ptr_t {
     }
 
     pub fn from_header_and_cigar(mut header: mb_extra_t, cigar: &[u32]) -> Self {
-        let cap = header.cap.max(cigar.len() as u32).max(1);
-        header.cap = cap;
-        header.n_cigar = cigar.len() as i32;
+        header.n_cigar = i32::try_from(cigar.len()).expect("CIGAR length exceeds i32");
         Self::from_header_and_words(header, cigar)
     }
 
     pub fn from_header_and_words(mut header: mb_extra_t, words: &[u32]) -> Self {
-        let cap = header.cap.max(words.len() as u32).max(1);
+        let cap = header.cap.max(Self::word_count(words.len())).max(1);
         header.cap = cap;
-        header.n_cigar = header.n_cigar.min(words.len() as i32).max(0);
+        let max_cigar = i32::try_from(words.len()).unwrap_or(i32::MAX);
+        header.n_cigar = header.n_cigar.clamp(0, max_cigar);
         let mut out = Self::new(cap);
-        unsafe {
-            *out.ptr.as_mut() = header;
-        }
+        *out.header_mut() = header;
         if !words.is_empty() {
             unsafe {
                 std::ptr::copy_nonoverlapping(words.as_ptr(), out.cigar_mut_ptr(), words.len());
@@ -158,8 +171,9 @@ impl mb_extra_ptr_t {
     }
 
     pub fn set_cigar_from_vec(&mut self, values: Vec<u32>) {
-        self.ensure_capacity(values.len() as u32);
-        self.n_cigar = values.len() as i32;
+        let count = i32::try_from(values.len()).expect("CIGAR length exceeds i32");
+        self.ensure_capacity(count as u32);
+        self.header_mut().n_cigar = count;
         self.set_cs(0);
         if !values.is_empty() {
             unsafe {
@@ -169,23 +183,27 @@ impl mb_extra_ptr_t {
     }
 
     pub fn truncate_cigar(&mut self, len: usize) {
-        self.n_cigar = self.n_cigar.min(len as i32);
+        self.header_mut().n_cigar = self.n_cigar.min(i32::try_from(len).unwrap_or(i32::MAX));
         self.set_cs(0);
     }
 
     pub fn push_cigar(&mut self, value: u32) {
         let len = self.n_cigar.max(0) as usize;
-        self.ensure_capacity((len + 1) as u32);
+        let next = i32::try_from(len + 1).expect("CIGAR length exceeds i32");
+        self.ensure_capacity(next as u32);
         unsafe {
             *self.cigar_mut_ptr().add(len) = value;
         }
-        self.n_cigar = len as i32 + 1;
+        self.header_mut().n_cigar = next;
         self.set_cs(0);
     }
 
     pub fn set_tag_words_from_slice(&mut self, values: &[u32]) {
         let len = self.n_cigar.max(0) as usize;
-        self.ensure_capacity((len + values.len()) as u32);
+        let total = len
+            .checked_add(values.len())
+            .expect("alignment word count overflow");
+        self.ensure_capacity(Self::word_count(total));
         if !values.is_empty() {
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -200,7 +218,7 @@ impl mb_extra_ptr_t {
 
     pub fn push_word(&mut self, value: u32) {
         let len = self.cigar_all().len();
-        self.ensure_capacity((len + 1) as u32);
+        self.ensure_capacity(Self::word_count(len + 1));
         unsafe {
             *self.cigar_mut_ptr().add(len) = value;
         }
@@ -212,7 +230,11 @@ impl mb_extra_ptr_t {
             return;
         }
         let len = self.n_cigar.max(0) as usize;
-        self.ensure_capacity((len + values.len()) as u32);
+        let total = len
+            .checked_add(values.len())
+            .expect("CIGAR length overflow");
+        let next = i32::try_from(total).expect("CIGAR length exceeds i32");
+        self.ensure_capacity(next as u32);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 values.as_ptr(),
@@ -220,7 +242,7 @@ impl mb_extra_ptr_t {
                 values.len(),
             );
         }
-        self.n_cigar = (len + values.len()) as i32;
+        self.header_mut().n_cigar = next;
         self.set_cs(0);
     }
 
@@ -234,33 +256,57 @@ impl mb_extra_ptr_t {
                 std::ptr::copy(ptr.add(index + 1), ptr.add(index), len - index - 1);
             }
         }
-        self.n_cigar -= 1;
+        self.header_mut().n_cigar -= 1;
         self.set_cs(0);
         value
     }
 
+    /// # Panics
+    ///
+    /// Panics if the capacity exceeds the platform's allocation size limit.
     pub fn ensure_capacity(&mut self, needed: u32) {
         if needed <= self.cap {
             return;
         }
         let new_cap = needed.max(1);
         let old_cap = self.cap.max(1);
-        let old_size =
-            std::mem::size_of::<mb_extra_t>() + old_cap as usize * std::mem::size_of::<u32>();
-        let new_size =
-            std::mem::size_of::<mb_extra_t>() + new_cap as usize * std::mem::size_of::<u32>();
-        let align = std::mem::align_of::<mb_extra_t>();
-        let layout = std::alloc::Layout::from_size_align(old_size, align).unwrap();
+        let layout = Self::allocation_layout(old_cap);
+        let new_layout = Self::allocation_layout(new_cap);
         let raw = unsafe {
-            std::alloc::realloc(self.ptr.as_ptr().cast(), layout, new_size) as *mut mb_extra_t
+            std::alloc::realloc(self.ptr.as_ptr().cast(), layout, new_layout.size())
+                as *mut mb_extra_t
         };
         if raw.is_null() {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(new_size, align).unwrap(),
-            );
+            std::alloc::handle_alloc_error(new_layout);
         }
         self.ptr = unsafe { NonNull::new_unchecked(raw) };
-        self.cap = new_cap;
+        // Tag scans can read spare words up to capacity after a caller sets the CS flag.
+        unsafe {
+            self.cigar_mut_ptr()
+                .add(old_cap as usize)
+                .write_bytes(0, (new_cap - old_cap) as usize);
+        }
+        self.header_mut().cap = new_cap;
+    }
+
+    fn word_count(len: usize) -> u32 {
+        u32::try_from(len).expect("alignment word count exceeds u32")
+    }
+
+    pub(crate) fn header_mut(&mut self) -> &mut mb_extra_t {
+        unsafe { self.ptr.as_mut() }
+    }
+
+    pub fn set_cs(&mut self, value: u32) {
+        self.header_mut().set_cs(value);
+    }
+
+    pub fn set_n_ambi(&mut self, value: u32) {
+        self.header_mut().set_n_ambi(value);
+    }
+
+    pub fn add_n_ambi(&mut self, value: u32) {
+        self.header_mut().add_n_ambi(value);
     }
 
     fn cigar_ptr(&self) -> *const u32 {
@@ -282,10 +328,7 @@ impl Clone for mb_extra_ptr_t {
 
 impl Drop for mb_extra_ptr_t {
     fn drop(&mut self) {
-        let cap = self.cap.max(1);
-        let size = std::mem::size_of::<mb_extra_t>() + cap as usize * std::mem::size_of::<u32>();
-        let align = std::mem::align_of::<mb_extra_t>();
-        let layout = std::alloc::Layout::from_size_align(size, align).unwrap();
+        let layout = Self::allocation_layout(self.cap);
         unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
     }
 }
@@ -318,12 +361,6 @@ impl std::ops::Deref for mb_extra_ptr_t {
 
     fn deref(&self) -> &Self::Target {
         unsafe { self.ptr.as_ref() }
-    }
-}
-
-impl std::ops::DerefMut for mb_extra_ptr_t {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.ptr.as_mut() }
     }
 }
 
@@ -727,6 +764,29 @@ pub fn mb_pestat<H: AsRef<[mb_hit_t]>>(
     hit: &[H],
     pes: &mut [mb_pestat_t; 4],
 ) {
+    pestat(
+        opt,
+        n_frag,
+        seg_off,
+        seg_cnt,
+        n_hit,
+        hit,
+        pes,
+        &Diag::process(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pestat<H: AsRef<[mb_hit_t]>>(
+    opt: &mb_opt_t,
+    n_frag: i32,
+    seg_off: &[i32],
+    seg_cnt: &[i32],
+    n_hit: &[i32],
+    hit: &[H],
+    pes: &mut [mb_pestat_t; 4],
+    diag: &Diag,
+) {
     const MIN_DIR_CNT: i32 = 20;
     const MIN_DIR_RATIO: f64 = 0.05;
     const OUTLIER_BOUND: f64 = 2.0;
@@ -753,6 +813,15 @@ pub fn mb_pestat<H: AsRef<[mb_hit_t]>>(
             is[dir].push(dist as u64);
         }
     }
+    diagln!(
+        diag,
+        LEVEL_MESSAGE,
+        "[M::mb_pestat] # candidate unique pairs for (FF, FR, RF, RR): ({}, {}, {}, {})",
+        is[0].len(),
+        is[1].len(),
+        is[2].len(),
+        is[3].len()
+    );
     let max = is.iter().map(|v| v.len() as i32).max().unwrap_or(0);
     for d in 0..4usize {
         let q = &mut is[d];
@@ -792,7 +861,14 @@ pub fn mb_pestat<H: AsRef<[mb_hit_t]>>(
             }
         }
         r.std = (r.std / x as f64).sqrt();
-        let _ = p50;
+        let orientation = ["FF", "FR", "RF", "RR"][d];
+        diagln!(
+            diag,
+            LEVEL_MESSAGE,
+            "[M::mb_pestat::{orientation}] (25, 50, 75) percentile: ({p25}, {p50}, {p75}); mean and std.dev: ({:.2}, {:.2})",
+            r.avg,
+            r.std
+        );
         r.lo = (p25 as f64 - MAPPING_BOUND * (p75 - p25) as f64 + 0.499) as i32;
         r.hi = (p75 as f64 + MAPPING_BOUND * (p75 - p25) as f64 + 0.499) as i32;
         let lo_std = (r.avg - MAX_STDDEV * r.std + 0.499) as i32;
@@ -808,8 +884,9 @@ pub fn mb_pestat<H: AsRef<[mb_hit_t]>>(
         }
         let below = q.partition_point(|&dist| dist < r.lo as u64);
         let above = q.len() - q.partition_point(|&dist| dist <= r.hi as u64);
-        let orientation = ["FF", "FR", "RF", "RR"][d];
-        eprintln!(
+        diagln!(
+            diag,
+            LEVEL_MESSAGE,
             "[M::mb_pestat::{orientation}] low and high boundaries for proper pairs: ({}, {}); {:.2}/{:.2}% pairs are below/above the boundaries",
             r.lo,
             r.hi,
@@ -930,8 +1007,10 @@ pub fn mb_pair_hits(
         }
         ret.score = (max >> 32) as i32;
         ret.sub_sc = (max2 >> 32) as i32;
+        // Upstream promotes the signed cutoff to uint64_t before comparing.
+        let cutoff = (ret.score - tmp) as u64;
         for &(x, _) in &pp {
-            if (x >> 32) as i32 >= ret.score - tmp {
+            if (x >> 32) >= cutoff {
                 ret.n_sub += 1;
             }
         }
@@ -1121,7 +1200,7 @@ pub fn mb_matesw_align(
         );
         mb_seq_rev(qe as u32, qseq);
         mb_seq_rev(te as u32, tseq);
-        if ez.n_cigar > 0 && ez.max as i32 >= opt.min_dp_max * opt.a {
+        if ez.n_cigar > 0 && i64::from(ez.max) >= i64::from(opt.min_dp_max) * i64::from(opt.a) {
             h.p = Some(mb_extra_t::default().boxed());
             let cigar = ez.cigar.clone();
             mb_append_cigar(h, ez.n_cigar as u32, &cigar);
@@ -1136,11 +1215,12 @@ pub fn mb_matesw_align(
                 }) as i64;
             h.qs = qe - if ez.reach_end != 0 { qe } else { ez.max_q + 1 };
             if let Some(p) = &mut h.p {
-                p.dp_max = ez.max as i32;
-                p.dp_score = ez.max as i32;
-                p.dp_max2 = ((ez.max as f64 / rst.score as f64) * rst.score2 as f64 + 0.499) as i32;
+                p.header_mut().dp_max = ez.max as i32;
+                p.header_mut().dp_score = ez.max as i32;
+                p.header_mut().dp_max2 =
+                    ((ez.max as f64 / rst.score as f64) * rst.score2 as f64 + 0.499) as i32;
                 if p.dp_max2 < 0 {
-                    p.dp_max2 = 0;
+                    p.header_mut().dp_max2 = 0;
                 }
             }
             h.score = rst.score;
@@ -1229,16 +1309,21 @@ pub fn mb_matesw_core(
         if ts < 0 {
             ts = 0;
         }
-        let ctg_len = l2b.ctg[h0.tid as usize].len as i64;
-        if te > ctg_len {
-            te = ctg_len;
+        let ctg_len = l2b.ctg[h0.tid as usize].len;
+        // Upstream's unsigned comparison sends a negative end to the
+        // end of the contig, producing a whole-contig rescue window.
+        if te as u64 > ctg_len {
+            te = ctg_len as i64;
         }
-        if te - ts <= len as i64 {
+        let Ok(window_len) = i32::try_from(te - ts) else {
+            continue;
+        };
+        if window_len <= len {
             continue;
         }
         let mut ts2 = ts;
         let mut te2 = te;
-        let mut refseq = vec![0u8; (te - ts) as usize];
+        let mut refseq = vec![0u8; window_len as usize];
         let mt = if is_rev { l2b_meth_rev(mt0) } else { mt0 };
         l2b_getseq(l2b, h0.tid, ts, te, &mut refseq);
         let seq_idx = is_rev as usize;
@@ -1249,7 +1334,7 @@ pub fn mb_matesw_core(
             km,
             len,
             &seq[seq_idx],
-            (te - ts) as i32,
+            window_len,
             &refseq,
             7,
             mt,
@@ -1319,6 +1404,7 @@ pub fn mb_matesw(
     qseq: [&str; 2],
     is_meth: i32,
 ) -> i32 {
+    let unpaired_penalty = i64::from(opt.pen_unpair) * i64::from(opt.a);
     if opt.max_rescue == 0 {
         return 0;
     }
@@ -1342,7 +1428,7 @@ pub fn mb_matesw(
                 .as_ref()
                 .expect("mb_matesw requires h0[i]->p")
                 .dp_max;
-            if hit[r][i].proper_pair() == 0 && dp >= best - opt.pen_unpair * opt.a {
+            if hit[r][i].proper_pair() == 0 && i64::from(dp) >= i64::from(best) - unpaired_penalty {
                 m += 1;
                 n_res += 1;
             }
@@ -1371,7 +1457,7 @@ pub fn mb_matesw(
                 .as_ref()
                 .expect("mb_matesw requires h0[i]->p")
                 .dp_max;
-            if hit[r][i].proper_pair() == 0 && dp >= best - opt.pen_unpair * opt.a {
+            if hit[r][i].proper_pair() == 0 && i64::from(dp) >= i64::from(best) - unpaired_penalty {
                 a.push((
                     ((dp as u64) << 32) | hit[r][i].hash as u64,
                     ((i as u64) << 1) | r as u64,
@@ -1407,8 +1493,8 @@ pub fn mb_matesw(
         }
     }
     let min_sc = [
-        mb_hit_sum_score(km, n_hit[0], &hit[0]) / opt.a - opt.pen_unpair,
-        mb_hit_sum_score(km, n_hit[1], &hit[1]) / opt.a - opt.pen_unpair,
+        (mb_hit_sum_score(km, n_hit[0], &hit[0]) / opt.a).saturating_sub(opt.pen_unpair),
+        (mb_hit_sum_score(km, n_hit[1], &hit[1]) / opt.a).saturating_sub(opt.pen_unpair),
     ];
     let mut ha = [
         mb_hit_v {
@@ -1538,7 +1624,7 @@ pub fn mb_pair(
                         h.n_sub = 0;
                         h.subsc = 0;
                         if let Some(p) = &mut h.p {
-                            p.dp_max2 = 0;
+                            p.header_mut().dp_max2 = 0;
                         }
                     }
                 }
@@ -1580,8 +1666,10 @@ pub fn mb_pair(
                 }
             }
         }
-        let score_se = dp_max_se[0] + dp_max_se[1];
-        let score_se2 = dp_max_se2[0] + dp_max_se2[1];
+        let score_se = i64::from(dp_max_se[0]) + i64::from(dp_max_se[1]);
+        let score_se2 = i64::from(dp_max_se2[0]) + i64::from(dp_max_se2[1]);
+        let pair_threshold = score_se - i64::from(opt.pen_unpair) * i64::from(opt.a);
+        let paired_score = i64::from(paux.score);
         mb_sync_high_cov(n_hit[0], &mut hit[0]);
         mb_sync_high_cov(n_hit[1], &mut hit[1]);
         for r in 0..2 {
@@ -1589,21 +1677,21 @@ pub fn mb_pair(
                 h.set_proper_pair(0);
             }
         }
-        if paux.score >= score_se - opt.pen_unpair * opt.a {
+        if paired_score >= pair_threshold {
             let i0 = paux.i[0] as usize;
             let i1 = paux.i[1] as usize;
-            let mut score2 = paux.sub_sc;
+            let mut score2 = i64::from(paux.sub_sc);
             let identity = (hit[0][i0].mlen + hit[1][i1].mlen) as f64
                 / (hit[0][i0].blen + hit[1][i1].blen) as f64;
             if (hit[0][i0].id != hit[0][i0].parent || hit[1][i1].id != hit[1][i1].parent)
-                && score2 < score_se - opt.pen_unpair * opt.a
+                && score2 < pair_threshold
             {
-                score2 = score_se - opt.pen_unpair * opt.a;
+                score2 = pair_threshold;
             }
             let frac_high =
                 hit[0][i0].frac_high() as f64 / 255.0 + hit[1][i1].frac_high() as f64 / 255.0;
-            let mut diff = paux.score - score2;
-            let cap = paux.score + PE_BONUS * opt.a - score_se2;
+            let mut diff = paired_score - score2;
+            let cap = paired_score + i64::from(PE_BONUS) * i64::from(opt.a) - score_se2;
             if diff > cap {
                 diff = cap;
             }
@@ -1621,7 +1709,7 @@ pub fn mb_pair(
             if mapq_pe > 60 {
                 mapq_pe = 60;
             }
-            if mapq_pe <= 0 && paux.score > score2 {
+            if mapq_pe <= 0 && paired_score > score2 {
                 mapq_pe = 1;
             }
             for (r, &idx) in [i0, i1].iter().enumerate() {
@@ -1685,12 +1773,12 @@ pub fn mb_pair(
             }
             return;
         } else {
-            let diff = score_se - opt.pen_unpair * opt.a - paux.score;
-            let mapq_pe = 6 * diff / opt.a;
+            let diff = pair_threshold - paired_score;
+            let mapq_pe = 6 * diff / i64::from(opt.a);
             for r in 0..2usize {
                 for h in hit[r].iter_mut().take(n_hit[r] as usize) {
-                    if h.mapq > mapq_pe {
-                        h.mapq = mapq_pe;
+                    if i64::from(h.mapq) > mapq_pe {
+                        h.mapq = mapq_pe as i32;
                     }
                 }
             }
@@ -1711,6 +1799,15 @@ pub fn mb_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growing_alignment_extra_initializes_spare_tag_words() {
+        let mut extra = mb_extra_t::default().with_cigar(&[16]);
+        extra.ensure_capacity(4);
+        extra.set_cs(1);
+        assert_eq!(extra.cigar_all(), &[16, 0]);
+        assert_eq!(extra.clone().cigar_all(), &[16, 0]);
+    }
 
     #[test]
     fn insert_dir_matches_orientation_and_distance() {
@@ -1994,6 +2091,13 @@ mod tests {
         assert_eq!(ret.i, [0, 0]);
         assert!(ret.score > 140);
         assert_eq!((hit[0][0].proper_pair(), hit[1][0].proper_pair()), (1, 1));
+
+        hit[0][0].p.as_mut().unwrap().header_mut().dp_max = 5;
+        hit[1][0].p.as_mut().unwrap().header_mut().dp_max = 6;
+        mb_pair_hits((), &opt, &l2b, [1, 1], &mut hit, &pes, &mut ret);
+        assert_eq!(ret.n_pp, 1);
+        assert_eq!(ret.score, 12);
+        assert_eq!(ret.n_sub, 0);
     }
 
     #[test]
@@ -2329,6 +2433,50 @@ mod tests {
 
         assert!(hit[0][0].mapq < 60);
         assert_eq!(hit[0][0].mapq, hit[1][0].mapq);
+    }
+
+    #[test]
+    fn mate_rescue_preserves_upstreams_negative_window_end() {
+        let l2b = crate::l2bit::l2b_load("minibwa/chrM-human.l2b").unwrap();
+        let mut opt = mb_opt_t::default();
+        crate::options::mb_opt_init(&mut opt);
+        let mut anchor = mb_hit_t {
+            ts: 0,
+            te: 108,
+            ..Default::default()
+        };
+        anchor.set_rev(1);
+        let mut pes = [mb_pestat_t {
+            failed: 1,
+            ..Default::default()
+        }; 4];
+        pes[1] = mb_pestat_t {
+            lo: 260,
+            hi: 540,
+            failed: 0,
+            avg: 400.0,
+            std: 35.0,
+        };
+        let mut query = vec![0; 151];
+        l2b_getseq(&l2b, 0, 16112, 16263, &mut query);
+        let mut seq = [query, Vec::new()];
+        let mut rescued = mb_hit_v::default();
+        mb_matesw_core(
+            (),
+            &opt,
+            &l2b,
+            &pes,
+            &anchor,
+            0,
+            151,
+            &mut seq,
+            l2b_meth_t::L2B_METH_NONE,
+            &mut rescued,
+            0,
+            &mut ksw_extz_t::default(),
+        );
+        assert_eq!(rescued.a.len(), 1);
+        assert_eq!((rescued.a[0].ts, rescued.a[0].te), (16112, 16263));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::mapped_u64::U64Storage;
@@ -11,13 +11,24 @@ const BWT_CNT_SHIFT: u32 = 56;
 const BWT_CNT_MASK: u64 = (1u64 << BWT_CNT_SHIFT) - 1;
 
 fn c_path<P: AsRef<Path>>(path: P) -> PathBuf {
-    let lossy = path.as_ref().to_string_lossy();
-    let end = lossy
-        .as_bytes()
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(lossy.len());
-    PathBuf::from(lossy[..end].to_string())
+    let path = path.as_ref();
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        OsStr::from_bytes(&bytes[..end]).into()
+    }
+    #[cfg(not(unix))]
+    {
+        let lossy = path.to_string_lossy();
+        lossy
+            .split_once('\0')
+            .map_or(lossy.as_ref(), |p| p.0)
+            .into()
+    }
 }
 
 #[repr(C)]
@@ -166,9 +177,7 @@ pub fn mb_bwt_destroy(bwt: Option<mb_bwt_t>) {
 
 /// Original C static function `mb_bwt_data_len` from `minibwa/bwt.c:50`.
 pub fn mb_bwt_data_len(len: u64) -> u64 {
-    let bwt_len = (len + 127) / 128 * 4;
-    let occ_len = ((len + 127) / 128 + 1) * 4;
-    bwt_len + occ_len
+    len.div_ceil(128) * 8 + 4
 }
 
 /// BWT layout. Each block consists of u64[4]+u32[8], 64 bytes in total. The
@@ -176,6 +185,8 @@ pub fn mb_bwt_data_len(len: u64) -> u64 {
 /// count of A/C/G/T bases. The higher 8 bits store the count of A/C/G/T in the
 /// next 64nt. u32[8] keeps a BWT substring of 128nt in length. Because it
 /// follows little endian, it can also be considered as u64[4] etc.
+///
+/// `raw` contains little-endian 32-bit packed words when `is_byte` is zero.
 ///
 /// Original C global function `mb_bwt_init_from_raw` from `minibwa/bwt.c:64`.
 pub fn mb_bwt_init_from_raw(is_byte: i32, raw: &[u8], len: u64, primary: u64) -> mb_bwt_t {
@@ -197,7 +208,7 @@ pub fn mb_bwt_init_from_raw(is_byte: i32, raw: &[u8], len: u64, primary: u64) ->
             raw[i as usize] & 3
         } else {
             let word_start = ((i >> 4) as usize) * 4;
-            let b = u32::from_ne_bytes([
+            let b = u32::from_le_bytes([
                 raw[word_start],
                 raw[word_start + 1],
                 raw[word_start + 2],
@@ -246,9 +257,9 @@ fn c_assert_fail_bwt_init_from_raw(line: u32, assertion: &str) -> ! {
 #[inline(always)]
 pub fn mb_bwt_set_intv(bwt: &mb_bwt_t, c: i32, ik: &mut mb_sai_t) {
     let c = c as usize;
-    ik.x[0] = unsafe { *bwt.L2.get_unchecked(c) } + 1;
-    ik.x[1] = unsafe { *bwt.L2.get_unchecked(3 - c) } + 1;
-    ik.size = unsafe { *bwt.L2.get_unchecked(c + 1) } - unsafe { *bwt.L2.get_unchecked(c) };
+    ik.x[0] = bwt.L2[c] + 1;
+    ik.x[1] = bwt.L2[3 - c] + 1;
+    ik.size = bwt.L2[c + 1] - bwt.L2[c];
     ik.info = 0;
 }
 
@@ -264,9 +275,8 @@ pub fn mb_bwt_block_prefetch(bwt: &mb_bwt_t, k: u64) {
 
 #[inline(always)]
 pub fn mb_bwt_pre_prefetch(bwt: &mb_bwt_t, kmer: u32) {
-    if !bwt.pre.is_empty() {
-        let p = unsafe { bwt.pre.as_ptr().add(kmer as usize) };
-        crate::s2n_lite::_mm_prefetch(p as *const u8, 3);
+    if let Some(entry) = bwt.pre.get(kmer as usize) {
+        crate::s2n_lite::_mm_prefetch(std::ptr::from_ref(entry).cast(), 3);
     }
 }
 
@@ -286,8 +296,7 @@ pub fn mb_bwt_rank11(bwt: &mb_bwt_t, mut k: u64, c: u8) -> u64 {
         return 0;
     }
     if k == bwt.seq_len + 1 {
-        return unsafe { *bwt.L2.get_unchecked(c as usize + 1) }
-            - unsafe { *bwt.L2.get_unchecked(c as usize) };
+        return bwt.L2[c as usize + 1] - bwt.L2[c as usize];
     }
     k -= 1;
     k -= (k >= bwt.primary) as u64;
@@ -296,22 +305,20 @@ pub fn mb_bwt_rank11(bwt: &mb_bwt_t, mut k: u64, c: u8) -> u64 {
     } else {
         0
     };
-    let block = ((k >> 7) << 3) as usize;
-    let word = unsafe { *bwt.data.get_unchecked(block + c as usize) };
+    let start = ((k >> 7) << 3) as usize;
+    let block = &bwt.data[start..start + 8];
+    let word = block[c as usize];
     let mut n = (word & BWT_CNT_MASK) + ((word >> BWT_CNT_SHIFT) & mask);
-    let mut p = block + 4;
+    let mut p = 4;
     let end = p + ((k & 0x7f) >> 5) as usize;
     if (k & 0x7f) >= 64 {
         p += 2;
     }
     if p < end {
-        n += rank_aux1(unsafe { *bwt.data.get_unchecked(p) }, c) as u64;
+        n += rank_aux1(block[p], c) as u64;
         p += 1;
     }
-    n += rank_aux1(
-        unsafe { *bwt.data.get_unchecked(p) } << ((!k & 0x1f) << 1),
-        c,
-    ) as u64;
+    n += rank_aux1(block[p] << ((!k & 0x1f) << 1), c) as u64;
     if c == 0 {
         n -= !k & 0x1f;
     }
@@ -327,15 +334,9 @@ pub fn seek_block(bwt: &mb_bwt_t, k: u64, cnt: &mut [u64; 4]) -> usize {
     } else {
         0
     };
-    let data = bwt.data.as_ptr();
-    let x0 = unsafe { *data.add(p) };
-    let x1 = unsafe { *data.add(p + 1) };
-    let x2 = unsafe { *data.add(p + 2) };
-    let x3 = unsafe { *data.add(p + 3) };
-    cnt[0] = (x0 & BWT_CNT_MASK) + ((x0 >> BWT_CNT_SHIFT) & mask);
-    cnt[1] = (x1 & BWT_CNT_MASK) + ((x1 >> BWT_CNT_SHIFT) & mask);
-    cnt[2] = (x2 & BWT_CNT_MASK) + ((x2 >> BWT_CNT_SHIFT) & mask);
-    cnt[3] = (x3 & BWT_CNT_MASK) + ((x3 >> BWT_CNT_SHIFT) & mask);
+    for (count, &word) in cnt.iter_mut().zip(&bwt.data[p..p + 4]) {
+        *count = (word & BWT_CNT_MASK) + ((word >> BWT_CNT_SHIFT) & mask);
+    }
     (p + 4) * 2
 }
 
@@ -351,8 +352,8 @@ pub fn rank_aux4(bwt: &mb_bwt_t, x: u32) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn bwt_word32(bwt: &mb_bwt_t, q: usize) -> u32 {
-    unsafe { *(bwt.data.as_ptr() as *const u32).add(q) }
+fn bwt_word32(bwt: &mb_bwt_t, q: usize) -> u32 {
+    (bwt.data[q / 2] >> ((q & 1) * 32)) as u32
 }
 
 /// Original C global function `mb_bwt_rank1a` from `minibwa/bwt.c:173`.
@@ -360,6 +361,10 @@ unsafe fn bwt_word32(bwt: &mb_bwt_t, q: usize) -> u32 {
 pub fn mb_bwt_rank1a(bwt: &mb_bwt_t, mut k: u64, cnt: &mut [u64; 4]) {
     if k == 0 {
         *cnt = [0; 4];
+        return;
+    }
+    if k == bwt.seq_len + 1 {
+        *cnt = std::array::from_fn(|c| bwt.L2[c + 1] - bwt.L2[c]);
         return;
     }
     k -= 1;
@@ -371,10 +376,10 @@ pub fn mb_bwt_rank1a(bwt: &mb_bwt_t, mut k: u64, cnt: &mut [u64; 4]) {
     }
     let mut x = 0u32;
     while q < end {
-        x = x.wrapping_add(rank_aux4(bwt, unsafe { bwt_word32(bwt, q) }));
+        x = x.wrapping_add(rank_aux4(bwt, bwt_word32(bwt, q)));
         q += 1;
     }
-    let val = unsafe { bwt_word32(bwt, q) };
+    let val = bwt_word32(bwt, q);
     let tmp = val << ((!k & 0xf) << 1);
     x = x.wrapping_add(rank_aux4(bwt, tmp).wrapping_sub((!k & 0xf) as u32));
     cnt[0] += (x & 0xff) as u64;
@@ -385,28 +390,37 @@ pub fn mb_bwt_rank1a(bwt: &mb_bwt_t, mut k: u64, cnt: &mut [u64; 4]) {
 
 /// Original C global function `mb_bwt_rank2a` from `minibwa/bwt.c:192`.
 #[inline(always)]
-pub fn mb_bwt_rank2a(
-    bwt: &mb_bwt_t,
-    mut k: u64,
-    mut l: u64,
-    cntk: &mut [u64; 4],
-    cntl: &mut [u64; 4],
-) {
-    let mut k1 = k.wrapping_sub(1);
-    let mut l1 = l.wrapping_sub(1);
+pub fn mb_bwt_rank2a(bwt: &mb_bwt_t, k: u64, l: u64, cntk: &mut [u64; 4], cntl: &mut [u64; 4]) {
+    // The shared scan advances from the first position to the second.
+    let (mut k, mut l, cntk, cntl) = if k > l {
+        (l, k, cntl, cntk)
+    } else {
+        (k, l, cntk, cntl)
+    };
+    if k == 0 || bwt.seq_len == 0 {
+        mb_bwt_rank1a(bwt, k, cntk);
+        mb_bwt_rank1a(bwt, l, cntl);
+        return;
+    }
+    let mut k1 = k - 1;
+    let mut l1 = l - 1;
     k1 -= (k1 >= bwt.primary) as u64;
     l1 -= (l1 >= bwt.primary) as u64;
     mb_bwt_block_prefetch(bwt, k);
-    if (k1 >> 7) != (l1 >> 7) || k == 0 || l == 0 {
+    if (k1 >> 7) != (l1 >> 7) {
         mb_bwt_block_prefetch(bwt, l);
         mb_bwt_rank1a(bwt, k, cntk);
         mb_bwt_rank1a(bwt, l, cntl);
     } else if l - k == 1 {
-        let z = k - (k > bwt.primary) as u64;
         mb_bwt_rank1a(bwt, k, cntk);
         *cntl = *cntk;
+        // The primary row contributes the sentinel, which is absent from the packed BWT.
+        if k == bwt.primary {
+            return;
+        }
+        let z = k - (k > bwt.primary) as u64;
         let base = (((z >> 7) << 3) + 4 + (((z & 127) >> 5) as u64)) as usize;
-        let c = ((unsafe { *bwt.data.get_unchecked(base) } >> ((z & 31) << 1)) & 3) as usize;
+        let c = ((bwt.data[base] >> ((z & 31) << 1)) & 3) as usize;
         cntl[c] += 1;
     } else {
         k = k1;
@@ -419,18 +433,18 @@ pub fn mb_bwt_rank2a(
         }
         let mut x = 0u32;
         while q < endk {
-            x = x.wrapping_add(rank_aux4(bwt, unsafe { bwt_word32(bwt, q) }));
+            x = x.wrapping_add(rank_aux4(bwt, bwt_word32(bwt, q)));
             q += 1;
         }
         let mut y = x;
-        let val = unsafe { bwt_word32(bwt, q) };
+        let val = bwt_word32(bwt, q);
         let tmp = val << ((!k & 0xf) << 1);
         x = x.wrapping_add(rank_aux4(bwt, tmp).wrapping_sub((!k & 0xf) as u32));
         while q < endl {
-            y = y.wrapping_add(rank_aux4(bwt, unsafe { bwt_word32(bwt, q) }));
+            y = y.wrapping_add(rank_aux4(bwt, bwt_word32(bwt, q)));
             q += 1;
         }
-        let val = unsafe { bwt_word32(bwt, q) };
+        let val = bwt_word32(bwt, q);
         let tmp = val << ((!l & 0xf) << 1);
         y = y.wrapping_add(rank_aux4(bwt, tmp).wrapping_sub((!l & 0xf) as u32));
         *cntl = *cntk;
@@ -496,11 +510,8 @@ pub fn mb_bwt_extend_forward_one(bwt: &mb_bwt_t, ik: &mb_sai_t, c: usize) -> mb_
         _ => x0,
     };
     mb_sai_t {
-        x: [
-            x0,
-            unsafe { *bwt.L2.get_unchecked(c) } + 1 + unsafe { *tk.get_unchecked(c) },
-        ],
-        size: unsafe { *tl.get_unchecked(c) },
+        x: [x0, bwt.L2[c] + 1 + tk[c]],
+        size: tl[c],
         info: 0,
     }
 }
@@ -546,11 +557,8 @@ pub fn mb_bwt_extend_back_one(bwt: &mb_bwt_t, ik: &mb_sai_t, c: usize) -> mb_sai
         _ => x1,
     };
     mb_sai_t {
-        x: [
-            unsafe { *bwt.L2.get_unchecked(c) } + 1 + unsafe { *tk.get_unchecked(c) },
-            x1,
-        ],
-        size: unsafe { *tl.get_unchecked(c) },
+        x: [bwt.L2[c] + 1 + tk[c], x1],
+        size: tl[c],
         info: 0,
     }
 }
@@ -579,7 +587,7 @@ pub fn mb_bwt_back(
             l += 1;
         }
         debug_assert!(z < (1u64 << (f.pre_len * 2)));
-        *p = unsafe { *f.pre.get_unchecked(z as usize) };
+        *p = f.pre[z as usize];
     } else {
         p.size = 0;
     }
@@ -699,10 +707,7 @@ pub fn tq_push(q: &mut tiny_queue_t, x: i32) {
     debug_assert!(q.cap > 0);
     debug_assert!(q.count < q.cap);
     let idx = ((q.count + q.front) & (q.cap - 1)) as usize;
-    debug_assert!(idx < q.a.len());
-    unsafe {
-        *q.a.get_unchecked_mut(idx) = x;
-    }
+    q.a[idx] = x;
     q.count += 1;
 }
 
@@ -714,8 +719,7 @@ pub fn tq_shift(q: &mut tiny_queue_t) -> i32 {
     }
     debug_assert!(q.cap > 0);
     let idx = q.front as usize;
-    debug_assert!(idx < q.a.len());
-    let x = unsafe { *q.a.get_unchecked(idx) };
+    let x = q.a[idx];
     q.front += 1;
     q.front &= q.cap - 1;
     q.count -= 1;
@@ -792,7 +796,7 @@ pub fn mb_bwt_smem_batch(km: (), bwt: &mb_bwt_t, n: i32, a: &mut [mb_smem_entry_
                 }
             }
         } else if s.stage == 2 || s.stage == 5 {
-            s.p = unsafe { *bwt.pre.get_unchecked(s.kmer as usize) };
+            s.p = bwt.pre[s.kmer as usize];
             if s.p.size < s.min_occ as u64 {
                 s.i += bwt.pre_len as i32;
                 mb_bwt_set_intv(bwt, s.q[s.i as usize] as i32, &mut s.p);
@@ -861,8 +865,12 @@ pub fn mb_bwt_smem_batch(km: (), bwt: &mb_bwt_t, n: i32, a: &mut [mb_smem_entry_
     }
 }
 
+/// # Safety
+///
+/// The entry must be in the backward-extension state built by the SMEM
+/// search, and its query pointer must be readable at `s.i`.
 #[inline(always)]
-pub fn se_one_step_back_ref(bwt: &mb_bwt_t, s: &mut mb_smem_entry_ref) {
+pub unsafe fn se_one_step_back_ref(bwt: &mb_bwt_t, s: &mut mb_smem_entry_ref) {
     let c = unsafe { smem_q_ref(s, s.i) } as usize;
     debug_assert!(c < 4);
     let child = mb_bwt_extend_back_one(bwt, &s.p, c);
@@ -877,23 +885,30 @@ pub fn se_one_step_back_ref(bwt: &mb_bwt_t, s: &mut mb_smem_entry_ref) {
     }
 }
 
-pub fn mb_bwt_smem_batch_ref(
-    km: (),
-    bwt: &mb_bwt_t,
-    n: i32,
-    a: &mut [mb_smem_entry_ref],
-    v: &mut [mb_sai_v],
-) {
+/// Find SMEMs for a batch of entries backed by raw pointers.
+///
+/// # Safety
+///
+/// See [`mb_bwt_smem_batch_ref_with_queue`].
+pub unsafe fn mb_bwt_smem_batch_ref(km: (), bwt: &mb_bwt_t, n: i32, a: &mut [mb_smem_entry_ref]) {
     let mut tq = tiny_queue_t::default();
-    mb_bwt_smem_batch_ref_with_queue(km, bwt, n, a, v, &mut tq);
+    unsafe { mb_bwt_smem_batch_ref_with_queue(km, bwt, n, a, &mut tq) };
 }
 
-pub fn mb_bwt_smem_batch_ref_with_queue(
+/// Find SMEMs for a batch of entries while reusing scratch queue storage.
+///
+/// # Safety
+///
+/// `n` must be nonnegative and at most `a.len()`. In the first `n` entries,
+/// `min_len` must be positive and `0 <= st <= en`. Each `q` must point to at
+/// least `en` initialized query bytes, and each `v` must point to a live
+/// `mb_sai_v` available for exclusive access through that pointer. The query
+/// and output storage must remain valid throughout the call.
+pub unsafe fn mb_bwt_smem_batch_ref_with_queue(
     km: (),
     bwt: &mb_bwt_t,
     n: i32,
     a: &mut [mb_smem_entry_ref],
-    _v: &mut [mb_sai_v],
     tq: &mut tiny_queue_t,
 ) {
     tq_reset(km, tq, n);
@@ -946,7 +961,7 @@ pub fn mb_bwt_smem_batch_ref_with_queue(
                 }
             }
         } else if s.stage == 2 || s.stage == 5 {
-            s.p = unsafe { *bwt.pre.get_unchecked(s.kmer as usize) };
+            s.p = bwt.pre[s.kmer as usize];
             if s.p.size < s.min_occ as u64 {
                 s.i += bwt.pre_len as i32;
                 mb_bwt_set_intv(bwt, unsafe { smem_q_ref(s, s.i) } as i32, &mut s.p);
@@ -962,7 +977,7 @@ pub fn mb_bwt_smem_batch_ref_with_queue(
                 s.i = s.x + s.min_len;
                 s.stage = 4;
             } else {
-                se_one_step_back_ref(bwt, s);
+                unsafe { se_one_step_back_ref(bwt, s) };
             }
         } else if s.stage == 4 {
             if s.i == s.en {
@@ -1013,7 +1028,7 @@ pub fn mb_bwt_smem_batch_ref_with_queue(
                 s.x = s.i + 1;
                 s.stage = 1;
             } else {
-                se_one_step_back_ref(bwt, s);
+                unsafe { se_one_step_back_ref(bwt, s) };
             }
         }
         tq_push(tq, idx);
@@ -1025,15 +1040,13 @@ pub fn mb_bwt_smem_batch_ref_with_queue(
 /// Original C static function `bwt_invPsi` from `minibwa/bwt.c:460`.
 #[inline(always)]
 pub fn bwt_invPsi(bwt: &mb_bwt_t, k: u64) -> u64 {
+    if k == bwt.primary {
+        return 0;
+    }
     let x = k - (k > bwt.primary) as u64;
     let block = (((x >> 7) << 3) + 4 + ((x & 127) >> 5)) as usize;
-    let c = ((unsafe { *bwt.data.get_unchecked(block) } >> ((x & 31) << 1)) & 3) as u8;
-    let next = unsafe { *bwt.L2.get_unchecked(c as usize) } + 1 + mb_bwt_rank11(bwt, k, c);
-    if k == bwt.primary {
-        0
-    } else {
-        next
-    }
+    let c = ((bwt.data[block] >> ((x & 31) << 1)) & 3) as u8;
+    bwt.L2[c as usize] + 1 + mb_bwt_rank11(bwt, k, c)
 }
 
 /// `bwt->bwt` and `bwt->occ` must be precalculated.
@@ -1044,7 +1057,7 @@ pub fn mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) {
     drop(std::mem::take(&mut bwt.sa));
     bwt.sa_bit = sa_bit;
     bwt.n_sa = (bwt.seq_len + (1u64 << sa_bit)) >> sa_bit;
-    bwt.sa = uninit_u64_vec(bwt.n_sa as usize).into();
+    bwt.sa = vec![0; bwt.n_sa as usize].into();
 
     let mut isa = 0u64;
     let mut sa = bwt.seq_len;
@@ -1089,54 +1102,42 @@ pub fn mb_bwt_sa_batch_with_scratch(
     x: &mut [u64],
     z: &mut Vec<(u64, u64)>,
 ) {
-    let mask = (1u64 << bwt.sa_bit) - 1;
     if n <= 0 {
         return;
     }
+    let x = &mut x[..usize::try_from(n).expect("suffix query count exceeds address space")];
+    let mask = (1u64 << bwt.sa_bit) - 1;
     z.clear();
-    z.resize(n as usize, (0, 0));
-    let n = n as usize;
-    let z_ptr = z.as_mut_ptr();
-    let x_ptr = x.as_mut_ptr();
-    let sa_ptr = bwt.sa.as_ptr();
-    for i in 0..n {
-        let x_i = unsafe { *x_ptr.add(i) };
-        unsafe {
-            (*z_ptr.add(i)).0 = x_i;
-            (*z_ptr.add(i)).1 = i as u64;
-        }
+    z.reserve(x.len());
+    for (i, &x_i) in x.iter().enumerate() {
+        z.push((x_i, i as u64));
         if (x_i & mask) == 0 {
-            let sa = unsafe { sa_ptr.add((x_i >> bwt.sa_bit) as usize) };
-            crate::s2n_lite::_mm_prefetch(sa as *const u8, 3);
+            let sa = &bwt.sa[(x_i >> bwt.sa_bit) as usize];
+            crate::s2n_lite::_mm_prefetch(std::ptr::from_ref(sa).cast(), 3);
         } else {
             mb_bwt_block_prefetch(bwt, x_i);
         }
     }
     let mut step = 0u64;
-    let mut r = n;
+    let mut r = z.len();
     while r > 0 {
         let r0 = r;
         r = 0;
         for i in 0..r0 {
-            let zi = unsafe { *z_ptr.add(i) };
+            let zi = z[i];
             if (zi.0 & mask) == 0 {
-                unsafe {
-                    *x_ptr.add(zi.1 as usize) =
-                        step.wrapping_add(*sa_ptr.add((zi.0 >> bwt.sa_bit) as usize));
-                }
+                x[zi.1 as usize] = step.wrapping_add(bwt.sa[(zi.0 >> bwt.sa_bit) as usize]);
             } else {
-                unsafe { *z_ptr.add(r) = zi };
+                z[r] = zi;
                 r += 1;
             }
         }
-        for i in 0..r {
-            let x_i = bwt_invPsi(bwt, unsafe { (*z_ptr.add(i)).0 });
-            unsafe {
-                (*z_ptr.add(i)).0 = x_i;
-            }
+        for (row, _) in &mut z[..r] {
+            let x_i = bwt_invPsi(bwt, *row);
+            *row = x_i;
             if (x_i & mask) == 0 {
-                let sa = unsafe { sa_ptr.add((x_i >> bwt.sa_bit) as usize) };
-                crate::s2n_lite::_mm_prefetch(sa as *const u8, 3);
+                let sa = &bwt.sa[(x_i >> bwt.sa_bit) as usize];
+                crate::s2n_lite::_mm_prefetch(std::ptr::from_ref(sa).cast(), 3);
             } else {
                 mb_bwt_block_prefetch(bwt, x_i);
             }
@@ -1239,6 +1240,10 @@ fn mb_bwt_count_kmer_uninit(bwt: &mb_bwt_t, depth: i32, s: &mut [std::mem::Maybe
 /// Original C global function `mb_bwt_cache` from `minibwa/bwt.c:576`.
 pub fn mb_bwt_cache(bwt: &mut mb_bwt_t, len: i32) {
     bwt.pre.clear();
+    if bwt.seq_len == 0 {
+        bwt.pre_len = 0;
+        return;
+    }
     bwt.pre_len = len as u32;
     let n = 1usize << (len * 2);
     let mut pre = Vec::<std::mem::MaybeUninit<mb_sai_t>>::with_capacity(n);
@@ -1270,87 +1275,136 @@ pub fn read_huge<R: Read>(fp: &mut R, size: u64, a: &mut [u8]) -> u64 {
 }
 
 fn read_huge_u64_vec<R: Read>(fp: &mut R, n: u64) -> Option<Vec<u64>> {
-    let mut a = vec![0u64; n as usize];
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(a.as_mut_ptr() as *mut u8, n.checked_mul(8)? as usize)
-    };
-    read_huge(fp, n.checked_mul(8)?, bytes);
+    let n = usize::try_from(n).ok()?;
+    let byte_len = n.checked_mul(8)?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(n).ok()?;
+    words.resize(n, 0u64);
+    let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), byte_len) };
+    fp.read_exact(bytes).ok()?;
     #[cfg(target_endian = "big")]
-    {
-        for x in &mut a {
-            *x = u64::from_le(*x);
-        }
+    for x in &mut words {
+        *x = u64::from_le(*x);
     }
-    Some(a)
+    Some(words)
 }
 
-fn uninit_u64_vec(len: usize) -> Vec<u64> {
-    let mut a = Vec::<std::mem::MaybeUninit<u64>>::with_capacity(len);
-    unsafe {
-        a.set_len(len);
-        let ptr = a.as_mut_ptr() as *mut u64;
-        let cap = a.capacity();
-        std::mem::forget(a);
-        Vec::from_raw_parts(ptr, len, cap)
+fn valid_bwt_header(bwt: &mb_bwt_t) -> bool {
+    bwt.seq_len <= BWT_CNT_MASK
+        && bwt.primary <= bwt.seq_len
+        && (bwt.primary != 0 || bwt.seq_len == 0)
+        && bwt.L2.windows(2).all(|pair| pair[0] <= pair[1])
+}
+
+fn expected_sa_count(bwt: &mb_bwt_t) -> Option<u64> {
+    if bwt.sa_bit == u32::MAX {
+        Some(0)
+    } else if bwt.sa_bit < 64 {
+        Some((bwt.seq_len >> bwt.sa_bit) + 1)
+    } else {
+        None
     }
 }
 
-fn read_huge_u64_vec_uninit<R: Read>(fp: &mut R, n: u64) -> Option<Vec<u64>> {
-    let mut a = uninit_u64_vec(n as usize);
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(a.as_mut_ptr() as *mut u8, n.checked_mul(8)? as usize)
-    };
-    read_huge(fp, n.checked_mul(8)?, bytes);
-    #[cfg(target_endian = "big")]
-    {
-        for x in &mut a {
-            *x = u64::from_le(*x);
+#[cfg(feature = "validateinput")]
+fn validate_bwt(bwt: &mb_bwt_t) -> Option<()> {
+    let mut counts = [0; 4];
+    for (block, words) in bwt.data.chunks_exact(8).enumerate() {
+        let start = (block as u64) * 128;
+        let n_bases = (bwt.seq_len - start).min(128);
+        let mut first_half = [0; 4];
+        let mut second_half = [0; 4];
+        for i in 0..n_bases {
+            let code = (words[4 + (i / 32) as usize] >> ((i % 32) * 2)) & 3;
+            if i < 64 {
+                first_half[code as usize] += 1;
+            } else {
+                second_half[code as usize] += 1;
+            }
+        }
+        for base in 0..4 {
+            let stored_half = if n_bases > 64 { first_half[base] } else { 0 };
+            if words[base] != counts[base] | (stored_half << BWT_CNT_SHIFT) {
+                return None;
+            }
+            counts[base] += first_half[base] + second_half[base];
         }
     }
-    Some(a)
+    let final_counts = &bwt.data[bwt.data.len() - 4..];
+    if final_counts != counts
+        || !bwt
+            .L2
+            .windows(2)
+            .zip(counts)
+            .all(|(pair, count)| pair[1] - pair[0] == count)
+    {
+        return None;
+    }
+    if let Some((&first, remaining)) = bwt.sa.split_first() {
+        if first != u64::MAX || remaining.iter().any(|&value| value >= bwt.seq_len) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Original C global function `mb_bwt_load_raw` from `minibwa/bwt.c:600`.
 pub fn mb_bwt_load_raw<P: AsRef<Path>>(fn_: P) -> Option<mb_bwt_t> {
     let mut fp = File::open(c_path(fn_)).ok()?;
     let file_len = fp.metadata().ok()?.len();
-    let raw_size = file_len
-        .checked_sub(std::mem::size_of::<u64>() as u64 * 5)
-        .map(|n| n >> 2)
-        .unwrap_or(0);
     let mut hdr = [0u8; 40];
-    let _ = fp.read(&mut hdr);
-    let primary = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-    let mut L2 = [0u64; 5];
-    for i in 1..5usize {
-        let start = i * 8;
-        L2[i] = u64::from_le_bytes(hdr[start..start + 8].try_into().unwrap());
+    fp.read_exact(&mut hdr).ok()?;
+    let word = |i: usize| u64::from_le_bytes(hdr[i * 8..i * 8 + 8].try_into().unwrap());
+    let primary = word(0);
+    let len = word(4);
+    let raw_bytes = len.div_ceil(16).checked_mul(4)?;
+    if len > BWT_CNT_MASK
+        || primary > len
+        || (primary == 0 && len != 0)
+        || raw_bytes > file_len.checked_sub(40)?
+    {
+        return None;
     }
-    let mut raw = vec![0u8; (raw_size << 2) as usize];
-    read_huge(&mut fp, raw_size << 2, &mut raw);
-    Some(mb_bwt_init_from_raw(0, &raw, L2[4], primary))
+    let mut raw = Vec::new();
+    let raw_bytes = usize::try_from(raw_bytes).ok()?;
+    raw.try_reserve_exact(raw_bytes).ok()?;
+    raw.resize(raw_bytes, 0);
+    fp.read_exact(&mut raw).ok()?;
+    let bwt = mb_bwt_init_from_raw(0, &raw, len, primary);
+    #[cfg(feature = "validateinput")]
+    if (1..=4).any(|i| bwt.L2[i] != word(i)) {
+        return None;
+    }
+    Some(bwt)
+}
+
+/// Save a packed BWT, reporting any open, write or flush error.
+pub fn try_mb_bwt_save<P: AsRef<Path>>(fn_: P, bwt: &mb_bwt_t) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "inconsistent BWT dimensions");
+    let data_len = usize::try_from(bwt.data_len).map_err(|_| invalid())?;
+    let data = bwt.data.get(..data_len).ok_or_else(invalid)?;
+    let n_sa = usize::try_from(bwt.n_sa).map_err(|_| invalid())?;
+    let sa = bwt.sa.get(..n_sa).ok_or_else(invalid)?;
+    let mut fp = File::create(c_path(fn_))?;
+    fp.write_all(MB_MAGIC)?;
+    fp.write_all(&bwt.sa_bit.to_le_bytes())?;
+    fp.write_all(&bwt.primary.to_le_bytes())?;
+    for count in &bwt.L2[1..] {
+        fp.write_all(&count.to_le_bytes())?;
+    }
+    write_u64_slice_le(&mut fp, data)?;
+    fp.write_all(&bwt.n_sa.to_le_bytes())?;
+    write_u64_slice_le(&mut fp, sa)?;
+    fp.flush()
 }
 
 /// Original C global function `mb_bwt_save` from `minibwa/bwt.c:622`.
 pub fn mb_bwt_save<P: AsRef<Path>>(fn_: P, bwt: &mb_bwt_t) -> i32 {
-    let fp = match File::create(c_path(fn_)) {
-        Ok(fp) => fp,
-        Err(_) => return -1,
-    };
-    let mut fp = fp;
-    let _ = fp.write_all(MB_MAGIC);
-    let _ = fp.write_all(&bwt.sa_bit.to_le_bytes());
-    let _ = fp.write_all(&bwt.primary.to_le_bytes());
-    for i in 1..5usize {
-        let _ = fp.write_all(&bwt.L2[i].to_le_bytes());
+    if try_mb_bwt_save(fn_, bwt).is_ok() {
+        0
+    } else {
+        -1
     }
-    let _ = write_u64_slice_le(&mut fp, &bwt.data[..bwt.data_len as usize]);
-    let _ = fp.write_all(&bwt.n_sa.to_le_bytes());
-    if bwt.sa_bit != u32::MAX && bwt.n_sa > 0 && !bwt.sa.is_empty() {
-        let _ = write_u64_slice_le(&mut fp, &bwt.sa[..bwt.n_sa as usize]);
-    }
-    let _ = fp.flush();
-    0
 }
 
 fn write_u64_slice_le<W: Write>(writer: &mut W, words: &[u64]) -> std::io::Result<()> {
@@ -1390,22 +1444,28 @@ pub fn mb_bwt_load<P: AsRef<Path>>(fn_: P) -> Option<mb_bwt_t> {
         bwt.L2[i] = u64::from_le_bytes(x[start..start + 8].try_into().unwrap());
     }
     bwt.seq_len = bwt.L2[4];
+    if !valid_bwt_header(&bwt) {
+        return None;
+    }
     bwt.data_len = mb_bwt_data_len(bwt.seq_len);
+    let expected_n_sa = expected_sa_count(&bwt)?;
+    let expected_bytes = 56 + 8 * (bwt.data_len + expected_n_sa);
+    let metadata = fp.metadata().ok()?;
+    if metadata.is_file() && metadata.len() < expected_bytes {
+        return None;
+    }
     bwt.data = read_huge_u64_vec(&mut fp, bwt.data_len)?.into();
     let mut n_sa = [0u8; 8];
-    let _ = fp.read(&mut n_sa);
+    fp.read_exact(&mut n_sa).ok()?;
     bwt.n_sa = u64::from_le_bytes(n_sa);
-    if bwt.sa_bit != u32::MAX && bwt.n_sa > 0 {
-        let step = 1u64.checked_shl(bwt.sa_bit).unwrap_or(0);
-        if step == 0 {
-            return None;
-        }
-        let expected_n_sa = (bwt.seq_len + step) >> bwt.sa_bit;
-        if bwt.n_sa != expected_n_sa {
-            return None;
-        }
-        bwt.sa = read_huge_u64_vec_uninit(&mut fp, bwt.n_sa)?.into();
+    if bwt.n_sa != expected_n_sa {
+        return None;
     }
+    if bwt.n_sa > 0 {
+        bwt.sa = read_huge_u64_vec(&mut fp, bwt.n_sa)?.into();
+    }
+    #[cfg(feature = "validateinput")]
+    validate_bwt(&bwt)?;
     Some(bwt)
 }
 
@@ -1429,27 +1489,24 @@ pub fn mb_bwt_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<mb_bwt_t
             bwt.L2[i] = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
         }
         bwt.seq_len = bwt.L2[4];
-        bwt.data_len = mb_bwt_data_len(bwt.seq_len);
-        let data_off = 48usize;
-        let data_bytes = (bwt.data_len as usize).checked_mul(std::mem::size_of::<u64>())?;
-        let n_sa_off = data_off.checked_add(data_bytes)?;
-        if bytes.len() < n_sa_off + 8 {
+        if !valid_bwt_header(&bwt) {
             return None;
         }
-        bwt.data = mapped_u64_slice(Arc::clone(&map), data_off, bwt.data_len as usize)?;
-        bwt.n_sa = u64::from_le_bytes(bytes[n_sa_off..n_sa_off + 8].try_into().unwrap());
-        if bwt.sa_bit != u32::MAX && bwt.n_sa > 0 {
-            let step = 1u64.checked_shl(bwt.sa_bit).unwrap_or(0);
-            if step == 0 {
-                return None;
-            }
-            let expected_n_sa = (bwt.seq_len + step) >> bwt.sa_bit;
-            if bwt.n_sa != expected_n_sa {
-                return None;
-            }
-            let sa_off = n_sa_off + 8;
-            bwt.sa = mapped_u64_slice(map, sa_off, bwt.n_sa as usize)?;
+        bwt.data_len = mb_bwt_data_len(bwt.seq_len);
+        let data_off = 48usize;
+        let data_len = usize::try_from(bwt.data_len).ok()?;
+        let n_sa_off = data_off.checked_add(data_len.checked_mul(8)?)?;
+        let sa_off = n_sa_off.checked_add(8)?;
+        bwt.n_sa = u64::from_le_bytes(bytes.get(n_sa_off..sa_off)?.try_into().unwrap());
+        if bwt.n_sa != expected_sa_count(&bwt)? {
+            return None;
         }
+        bwt.data = mapped_u64_slice(Arc::clone(&map), data_off, data_len)?;
+        if bwt.n_sa > 0 {
+            bwt.sa = mapped_u64_slice(map, sa_off, usize::try_from(bwt.n_sa).ok()?)?;
+        }
+        #[cfg(feature = "validateinput")]
+        validate_bwt(&bwt)?;
         Some(bwt)
     }
     #[cfg(not(all(unix, not(target_arch = "wasm32"), target_endian = "little")))]
@@ -1500,7 +1557,13 @@ mod tests {
             (1, 2),
             (31, 32),
             (63, 65),
+            (65, 16),
+            (50, 20),
+            (2, 1),
+            (1, 0),
             (128, 191),
+            (211, 212),
+            (212, 211),
             (212, 320),
             (500, 514),
         ] {
@@ -1514,6 +1577,32 @@ mod tests {
             assert_eq!(cntk, expect_k, "k={k} l={l}");
             assert_eq!(cntl, expect_l, "k={k} l={l}");
         }
+    }
+
+    #[test]
+    fn empty_bwt_ranks_exclude_the_sentinel() {
+        let bwt = mb_bwt_init_from_raw(1, &[], 0, 0);
+        let mut first = [1; 4];
+        mb_bwt_rank1a(&bwt, 1, &mut first);
+        assert_eq!(first, [0; 4]);
+        for (k, l) in [(0, 1), (1, 0), (1, 1)] {
+            let mut first = [1; 4];
+            let mut second = [2; 4];
+            mb_bwt_rank2a(&bwt, k, l, &mut first, &mut second);
+            assert_eq!(first, [0; 4]);
+            assert_eq!(second, [0; 4]);
+        }
+    }
+
+    #[test]
+    fn adjacent_ranks_at_a_terminal_primary_exclude_the_sentinel() {
+        let raw = [3; 128];
+        let bwt = mb_bwt_init_from_raw(1, &raw, 128, 128);
+        let mut lower = [0; 4];
+        let mut upper = [0; 4];
+        mb_bwt_rank2a(&bwt, 128, 129, &mut lower, &mut upper);
+        assert_eq!(lower, [0, 0, 0, 128]);
+        assert_eq!(upper, lower);
     }
 
     #[test]
@@ -1678,13 +1767,11 @@ mod tests {
         let raw = dir.join("raw.bwt");
         {
             let mut fp = File::create(&raw).expect("create raw bwt");
-            fp.write_all(&bwt.primary.to_le_bytes()).unwrap();
-            for i in 1..5usize {
-                fp.write_all(&bwt.L2[i].to_le_bytes()).unwrap();
+            // The raw BWA format packs the bases T, A, C, G in one u32.
+            for field in [1u64, 1, 2, 3, 4] {
+                fp.write_all(&field.to_le_bytes()).unwrap();
             }
-            for &word in &bwt.data[..bwt.data_len as usize] {
-                fp.write_all(&word.to_le_bytes()).unwrap();
-            }
+            fp.write_all(&0xc600_0000u32.to_le_bytes()).unwrap();
         }
         let raw_arg = format!("{}\0hidden", raw.to_string_lossy());
         assert!(mb_bwt_load_raw(raw_arg).is_some());
@@ -1693,36 +1780,54 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn save_ignores_post_open_write_errors_like_original() {
+    fn save_returns_post_open_write_errors() {
         if !std::path::Path::new("/dev/full").exists() {
             return;
         }
         let mut bwt = mb_bwt_init_from_raw(1, &[0, 1, 2, 3], 4, 2);
         bwt.sa_bit = u32::MAX;
-        assert_eq!(mb_bwt_save("/dev/full", &bwt), 0);
+        assert!(try_mb_bwt_save("/dev/full", &bwt).is_err());
+        assert_eq!(mb_bwt_save("/dev/full", &bwt), -1);
     }
 
     #[test]
-    fn load_short_valid_mbw_zero_fills_like_original() {
+    fn load_rejects_truncated_bwt_and_suffix_samples() {
         let path =
             std::env::temp_dir().join(format!("minibwa-rs-short-mbw-{}.mbw", std::process::id()));
-        {
-            let mut fp = File::create(&path).expect("create short BWT");
-            fp.write_all(MB_MAGIC).unwrap();
-            fp.write_all(&u32::MAX.to_le_bytes()).unwrap();
-            fp.write_all(&0u64.to_le_bytes()).unwrap();
-            fp.write_all(&1u64.to_le_bytes()).unwrap();
-            fp.write_all(&1u64.to_le_bytes()).unwrap();
-            fp.write_all(&1u64.to_le_bytes()).unwrap();
-            fp.write_all(&1u64.to_le_bytes()).unwrap();
+        let mut bwt = mb_bwt_init_from_raw(1, &[3, 0, 1, 2], 4, 1);
+        mb_bwt_gen_sa(&mut bwt, 1);
+        assert_eq!(mb_bwt_save(&path, &bwt), 0);
+        let full = std::fs::read(&path).unwrap();
+        assert!(mb_bwt_load(&path).is_some());
+        for len in [48, 56, full.len() - 1] {
+            std::fs::write(&path, &full[..len]).unwrap();
+            assert!(mb_bwt_load(&path).is_none());
+            assert!(mb_bwt_load_mmap(&path, 0).is_none());
         }
-        let loaded = mb_bwt_load(&path).expect("short valid-header BWT still loads");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.seq_len, 1);
-        assert_eq!(loaded.data_len, mb_bwt_data_len(1));
-        assert_eq!(loaded.data, vec![0; loaded.data_len as usize]);
-        assert_eq!(loaded.n_sa, 0);
-        assert!(loaded.sa.is_empty());
+    }
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn validateinput_rejects_incorrect_bwt_checkpoints() {
+        let path = std::env::temp_dir().join(format!(
+            "minibwa-rs-bad-mbw-checkpoint-{}.mbw",
+            std::process::id()
+        ));
+        let bwt = mb_bwt_init_from_raw(1, &[3, 0, 1, 2], 4, 1);
+        assert_eq!(mb_bwt_save(&path, &bwt), 0);
+        let mut contents = std::fs::read(&path).unwrap();
+        contents[48] = 1;
+        std::fs::write(&path, contents).unwrap();
+        assert!(mb_bwt_load(&path).is_none());
+        assert!(mb_bwt_load_mmap(&path, 0).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inverse_psi_at_the_sentinel_does_not_read_past_a_full_block() {
+        let bwt = mb_bwt_init_from_raw(1, &[3; 128], 128, 128);
+        assert_eq!(bwt_invPsi(&bwt, 128), 0);
     }
 
     #[test]

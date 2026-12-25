@@ -216,17 +216,15 @@ fn parse_decimal_int_prefix(s: &str) -> (i64, usize) {
     };
     let digits = i;
     let mut value = 0i64;
+    let sign = if neg { -1 } else { 1 };
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         value = value
             .saturating_mul(10)
-            .saturating_add((bytes[i] - b'0') as i64);
+            .saturating_add(sign * i64::from(bytes[i] - b'0'));
         i += 1;
     }
     if i == digits {
         return (0, 0);
-    }
-    if neg {
-        value = value.saturating_neg();
     }
     (value, i.max(start))
 }
@@ -253,16 +251,9 @@ pub fn kom_panic(func: &str, msg: &str) -> ! {
 pub fn str_enlarge(km: (), s: &mut kstring_t, l: i32) {
     let need = s.l + l as usize + 1;
     if need > s.m {
-        s.m = need;
-        s.m = s.m.wrapping_sub(1);
-        s.m |= s.m >> 1;
-        s.m |= s.m >> 2;
-        s.m |= s.m >> 4;
-        s.m |= s.m >> 8;
-        s.m |= s.m >> 16;
-        s.m |= s.m >> 32;
-        s.m = s.m.wrapping_add(1);
-        s.s.resize(s.m, 0);
+        let capacity = need.checked_next_power_of_two().unwrap_or(need);
+        s.s.resize(capacity, 0);
+        s.m = capacity;
     }
 }
 
@@ -517,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn numeric_helpers_use_c_strtod_prefixes() {
         assert_eq!(kom_parse_num("0x1p4K rest"), (16000, 6));
         assert_eq!(kom_parse_num("0x1.8p2M"), (6000000, 8));
@@ -529,8 +521,19 @@ mod tests {
         assert_eq!(kom_strtol("  -42xyz"), (-42, 5));
         assert_eq!(kom_atol("17\0hidden"), 17);
         assert_eq!(kom_strtol("abc"), (0, 0));
-        assert_eq!(kom_atol(neg), libc::c_long::MIN as i64);
-        assert_eq!(kom_atoi("4294967297"), 1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(kom_atol(neg), c_long::MIN as i64);
+            assert_eq!(
+                kom_atoi("4294967297"),
+                if c_long::BITS == 32 { i32::MAX } else { 1 }
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert_eq!(kom_atol(neg), i64::MIN);
+            assert_eq!(kom_atoi("4294967297"), 1);
+        }
     }
 
     #[test]

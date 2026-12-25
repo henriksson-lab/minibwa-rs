@@ -23,13 +23,22 @@ pub const MIN_AVAILABLE_WORD: u64 = 0x10000;
 pub const BWTINC_INSERT_SORT_NUM_ITEM: i64 = 7;
 
 fn c_path(path: &std::path::Path) -> std::path::PathBuf {
-    let lossy = path.to_string_lossy();
-    let end = lossy
-        .as_bytes()
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(lossy.len());
-    std::path::PathBuf::from(lossy[..end].to_string())
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        std::ffi::OsStr::from_bytes(&bytes[..end]).into()
+    }
+    #[cfg(not(unix))]
+    {
+        let lossy = path.to_string_lossy();
+        lossy
+            .split_once('\0')
+            .map_or(lossy.as_ref(), |p| p.0)
+            .into()
+    }
 }
 
 fn c_strerror(errno: i32) -> String {
@@ -50,48 +59,38 @@ fn einval() -> i32 {
     }
 }
 
-fn bwt_save_error_and_exit(path: &std::path::Path, err: std::io::Error) -> ! {
-    let reason = err
+fn packed_seek_error(path: &std::path::Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "BWTIncConstructFromPacked() : Can't seek on {} : {}",
+            path.display(),
+            c_strerror(einval())
+        ),
+    )
+}
+
+fn path_error(
+    path: &std::path::Path,
+    error: std::io::Error,
+    message: impl FnOnce(&std::path::Path, &str) -> String,
+) -> std::io::Error {
+    let reason = error
         .raw_os_error()
         .map(c_strerror)
-        .unwrap_or_else(|| err.to_string());
-    eprintln!(
-        "BWTSaveBwtCodeAndOcc(): Error writing to {} : {}",
-        path.display(),
-        reason
-    );
-    std::process::exit(1);
+        .unwrap_or_else(|| error.to_string());
+    std::io::Error::new(error.kind(), message(path, &reason))
 }
 
-fn bwt_packed_seek_error_and_exit(path: &std::path::Path) -> ! {
-    eprintln!(
-        "BWTIncConstructFromPacked() : Can't seek on {} : {}",
-        path.display(),
-        c_strerror(einval())
-    );
-    std::process::exit(1);
-}
-
-fn bwt_packed_read_error_and_exit(path: &std::path::Path, err: std::io::Error) -> ! {
-    let reason = err
-        .raw_os_error()
-        .map(c_strerror)
-        .unwrap_or_else(|| err.to_string());
-    eprintln!(
-        "BWTIncConstructFromPacked() : Can't read from {} : {}",
-        path.display(),
-        reason
-    );
-    std::process::exit(1);
-}
-
-fn bwt_packed_seek_back(fp: &mut std::fs::File, path: &std::path::Path, n: u64) {
-    let Ok(delta) = i64::try_from(n) else {
-        bwt_packed_seek_error_and_exit(path);
-    };
-    if fp.seek(std::io::SeekFrom::Current(-delta)).is_err() {
-        bwt_packed_seek_error_and_exit(path);
-    }
+fn bwt_packed_seek_back(
+    fp: &mut std::fs::File,
+    path: &std::path::Path,
+    n: u64,
+) -> std::io::Result<()> {
+    let delta = i64::try_from(n).map_err(|_| packed_seek_error(path))?;
+    fp.seek(std::io::SeekFrom::Current(-delta))
+        .map(|_| ())
+        .map_err(|_| packed_seek_error(path))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,17 +153,6 @@ fn as_qsint_slice_mut(values: &mut [bgint_t]) -> &mut [sbgint_t] {
     unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut sbgint_t, values.len()) }
 }
 
-fn uninit_vec<T>(len: usize) -> Vec<T> {
-    let mut values = Vec::<std::mem::MaybeUninit<T>>::with_capacity(len);
-    unsafe {
-        values.set_len(len);
-        let ptr = values.as_mut_ptr() as *mut T;
-        let cap = values.capacity();
-        std::mem::forget(values);
-        Vec::from_raw_parts(ptr, len, cap)
-    }
-}
-
 /// Original C static function `GenerateDNAOccCountTable` from `minibwa/bwtgen.c:115`.
 pub fn GenerateDNAOccCountTable(dnaDecodeTable: &mut [u32]) {
     for i in 0..DNA_OCC_CNT_TABLE_SIZE_IN_WORD {
@@ -198,11 +186,19 @@ pub fn BWTResidentSizeInWord(numChar: bgint_t) -> bgint_t {
 }
 
 /// Original C static function `BWTIncSetBuildSizeAndTextAddr` from `minibwa/bwtgen.c:158`.
-pub fn BWTIncSetBuildSizeAndTextAddr(bwtInc: &mut BWTInc) {
+pub fn BWTIncSetBuildSizeAndTextAddr(bwtInc: &mut BWTInc) -> std::io::Result<()> {
+    let insufficient = || {
+        std::io::Error::other(
+            "BWTIncSetBuildSizeAndTextAddr(): Not enough space allocated to continue construction!",
+        )
+    };
     let word_scale = (std::mem::size_of::<bgint_t>() / 4) as u64;
     let maxBuildSize;
     if bwtInc.bwt.textLength == 0 {
-        maxBuildSize = (bwtInc.availableWord - (2 + OCC_INTERVAL / CHAR_PER_WORD) * word_scale)
+        maxBuildSize = bwtInc
+            .availableWord
+            .checked_sub((2 + OCC_INTERVAL / CHAR_PER_WORD) * word_scale)
+            .ok_or_else(insufficient)?
             / (2 * CHAR_PER_WORD + 1)
             * CHAR_PER_WORD
             / word_scale;
@@ -212,16 +208,19 @@ pub fn BWTIncSetBuildSizeAndTextAddr(bwtInc: &mut BWTInc) {
             bwtInc.buildSize = maxBuildSize;
         }
     } else {
-        maxBuildSize = (bwtInc.availableWord
-            - bwtInc.bwt.bwtSizeInWord
-            - bwtInc.bwt.occSizeInWord
-            - (3 + bwtInc.numberOfIterationDone as u64 * OCC_INTERVAL / BIT_PER_CHAR as u64)
-                * word_scale)
+        let bookkeeping = (3 + bwtInc.numberOfIterationDone as u64 * OCC_INTERVAL
+            / BIT_PER_CHAR as u64)
+            * word_scale;
+        maxBuildSize = bwtInc
+            .availableWord
+            .checked_sub(bwtInc.bwt.bwtSizeInWord)
+            .and_then(|remaining| remaining.checked_sub(bwtInc.bwt.occSizeInWord))
+            .and_then(|remaining| remaining.checked_sub(bookkeeping))
+            .ok_or_else(insufficient)?
             / 3
             / word_scale;
         if maxBuildSize < CHAR_PER_WORD {
-            eprintln!("BWTIncSetBuildSizeAndTextAddr(): Not enough space allocated to continue construction!");
-            std::process::exit(1);
+            return Err(insufficient());
         }
         if bwtInc.incMaxBuildSize > 0 {
             bwtInc.buildSize = bwtInc.incMaxBuildSize.min(maxBuildSize);
@@ -233,14 +232,14 @@ pub fn BWTIncSetBuildSizeAndTextAddr(bwtInc: &mut BWTInc) {
         }
     }
     if bwtInc.buildSize < CHAR_PER_WORD {
-        eprintln!(
-            "BWTIncSetBuildSizeAndTextAddr(): Not enough space allocated to continue construction!"
-        );
-        std::process::exit(1);
+        return Err(insufficient());
     }
     bwtInc.buildSize = bwtInc.buildSize / CHAR_PER_WORD * CHAR_PER_WORD;
-    bwtInc.packedTextOffset = (2 * (bwtInc.buildSize + 1) * word_scale) as usize;
-    bwtInc.textBufferOffset = ((bwtInc.buildSize + 1) * word_scale) as usize;
+    let text_offset =
+        usize::try_from((bwtInc.buildSize + 1) * word_scale).map_err(|_| insufficient())?;
+    bwtInc.packedTextOffset = text_offset.checked_mul(2).ok_or_else(insufficient)?;
+    bwtInc.textBufferOffset = text_offset;
+    Ok(())
 }
 
 /// Original C global function `leadingZero` from `minibwa/bwtgen.c:203`.
@@ -390,7 +389,7 @@ pub fn BWTIncCreate(
     for (i, x) in packedShift.iter_mut().enumerate() {
         *x = BITS_IN_WORD - (i as u32 + 1) * BIT_PER_CHAR;
     }
-    let n_iter = (textLength - initialMaxBuildSize as u64) / incMaxBuildSize as u64 + 1;
+    let n_iter = (textLength - initialMaxBuildSize as u64) / u64::from(incMaxBuildSize.max(1)) + 1;
     let word_scale = (std::mem::size_of::<bgint_t>() / 4) as u64;
     let mut availableWord = BWTResidentSizeInWord(textLength)
         + BWTOccValueMinorSizeInWord(textLength)
@@ -513,7 +512,7 @@ mod tests {
         assert_eq!(inc.packedShift[0], 30);
         assert_eq!(inc.packedShift[15], 0);
         assert!(inc.availableWord >= MIN_AVAILABLE_WORD);
-        BWTIncSetBuildSizeAndTextAddr(&mut inc);
+        BWTIncSetBuildSizeAndTextAddr(&mut inc).unwrap();
         assert_eq!(inc.buildSize % CHAR_PER_WORD, 0);
         assert!(inc.packedTextOffset > inc.textBufferOffset);
     }
@@ -581,14 +580,17 @@ mod tests {
         let mut sorted_rank = [1, 2, 2, 5, 8, 9];
         let mut grouped_seq = [0, 1, 2, 3, 4, 5];
         let mut relative = [0u64; 6];
-        BWTIncBuildRelativeRank(
-            &mut sorted_rank,
-            &mut grouped_seq,
-            &mut relative,
-            5,
-            4,
-            &[0, 2, 4, 5, 6],
-        );
+        // The six suffix positions fit the output and are grouped by rank.
+        unsafe {
+            BWTIncBuildRelativeRank(
+                &mut sorted_rank,
+                &mut grouped_seq,
+                &mut relative,
+                5,
+                4,
+                &[0, 2, 4, 5, 6],
+            )
+        };
         assert_eq!(relative[5], 5);
         assert_eq!(relative[1], 1);
         assert_eq!(relative[2], 2);
@@ -766,6 +768,23 @@ mod tests {
         mb_bwtgen(&pac_arg, &raw2_arg, 64).expect("generate BWT");
         assert!(raw2.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packed_bwt_paths_preserve_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir =
+            std::env::temp_dir().join(format!("minibwa-rs-bwtgen-raw-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let packed = dir.join(std::ffi::OsStr::from_bytes(b"ref\xff.pac"));
+        let output = dir.join(std::ffi::OsStr::from_bytes(b"ref\xfe.raw"));
+        std::fs::write(&packed, [0x1b, 0, 0]).expect("write PAC");
+
+        mb_bwtgen(&packed, &output, 64).expect("build BWT with raw filename bytes");
+        let index = crate::bwt::mb_bwt_load_raw(&output).expect("read generated BWT");
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        assert_eq!(index.seq_len, 4);
     }
 }
 
@@ -1111,7 +1130,16 @@ unsafe fn BWTOccValue_ptr(bwt: &BWT, mut index: bgint_t, character: u32) -> bgin
 }
 
 /// Original C static function `BWTIncGetAbsoluteRank` from `minibwa/bwtgen.c:638`.
-pub fn BWTIncGetAbsoluteRank(
+///
+/// # Safety
+///
+/// `bwt` must hold the previous block's correctly generated packed BWT, decode
+/// table, and occurrence values. `packedText` must contain `numChar` bases,
+/// with a positive length divisible by `CHAR_PER_WORD`.
+/// `cumulativeCount` must contain the five cumulative bucket boundaries for
+/// those bases plus the previous block's first base, `firstCharInLastIteration`
+/// (0 through 3). Both output slices must have at least `numChar + 1` entries.
+pub unsafe fn BWTIncGetAbsoluteRank(
     bwt: &BWT,
     absoluteRank: &mut [bgint_t],
     seq: &mut [bgint_t],
@@ -1146,7 +1174,8 @@ unsafe fn BWTIncGetAbsoluteRank_ptr(
     let mut seqIndexFromEnd = [0u64; ALPHABET_SIZE];
     for i in 0..ALPHABET_SIZE {
         seqIndexFromStart[i] = unsafe { *cumulativeCount.add(i) };
-        seqIndexFromEnd[i] = unsafe { *cumulativeCount.add(i + 1) } - 1;
+        // An empty leading bucket uses the unsigned sentinel before rank zero.
+        seqIndexFromEnd[i] = unsafe { *cumulativeCount.add(i + 1) }.wrapping_sub(1);
     }
 
     let shift = BITS_IN_WORD - BIT_PER_CHAR;
@@ -1168,7 +1197,7 @@ unsafe fn BWTIncGetAbsoluteRank_ptr(
                     *seq.add(idx) = rankIndex;
                     *absoluteRank.add(idx) = saIndex;
                 }
-                seqIndexFromEnd[c as usize] -= 1;
+                seqIndexFromEnd[c as usize] = seqIndexFromEnd[c as usize].wrapping_sub(1);
             } else {
                 let idx = seqIndexFromStart[c as usize] as usize;
                 unsafe {
@@ -1191,7 +1220,15 @@ unsafe fn BWTIncGetAbsoluteRank_ptr(
 }
 
 /// Original C static function `BWTIncSortKey` from `minibwa/bwtgen.c:690`.
+///
+/// # Panics
+///
+/// Panics if either slice has fewer than `numItem` entries.
 pub fn BWTIncSortKey(key: &mut [bgint_t], seq: &mut [bgint_t], numItem: bgint_t) {
+    let count = usize::try_from(numItem).expect("item count does not fit usize");
+    let key = &mut key[..count];
+    let seq = &mut seq[..count];
+    // Both slices contain every item that the sort can access.
     unsafe { BWTIncSortKey_ptr(key.as_mut_ptr(), seq.as_mut_ptr(), numItem) }
 }
 
@@ -1343,7 +1380,16 @@ unsafe fn BWTIncSortKey_ptr(key: *mut bgint_t, seq: *mut bgint_t, numItem: bgint
 }
 
 /// Original C static function `BWTIncBuildRelativeRank` from `minibwa/bwtgen.c:868`.
-pub fn BWTIncBuildRelativeRank(
+///
+/// # Safety
+///
+/// `sortedRank` and `seq` must contain the absolute ranks and corresponding
+/// suffix positions produced by `BWTIncGetAbsoluteRank`, sorted within each
+/// bucket around the previous primary row. The three mutable slices must
+/// have at least `numItem + 1` entries, and all input suffix positions must
+/// be in `0..=numItem`. The five entries of `cumulativeCount` must be the same
+/// bucket boundaries used when building the absolute ranks.
+pub unsafe fn BWTIncBuildRelativeRank(
     sortedRank: &mut [bgint_t],
     seq: &mut [bgint_t],
     relativeRank: &mut [bgint_t],
@@ -1443,8 +1489,16 @@ pub fn BWTIncBuildBwt(
 }
 
 /// Original C static function `BWTIncMergeBwt` from `minibwa/bwtgen.c:943`.
+///
+/// # Safety
+///
+/// `sortedRank` and `insertBwt` must contain `numInsertBwt + 1` entries from
+/// incremental suffix sorting. The ranks other than the zero sentinel must
+/// be nondecreasing and no greater than `numOldBwt`. `oldBwt` must store
+/// `numOldBwt` packed bases followed by two padding words. `mergedBwt` must
+/// hold `numOldBwt + numInsertBwt` packed bases and two padding words.
 #[allow(unused_assignments)]
-pub fn BWTIncMergeBwt(
+pub unsafe fn BWTIncMergeBwt(
     sortedRank: &[bgint_t],
     oldBwt: &[u32],
     insertBwt: &[u32],
@@ -1790,7 +1844,16 @@ pub fn BWTGenerateOccValueFromBwt(
 }
 
 /// Original C static function `BWTIncConstruct` from `minibwa/bwtgen.c:1289`.
-pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
+///
+/// # Safety
+///
+/// `bwtInc` must be initialized by `BWTIncCreate` for the total input length,
+/// with its build size configured by `BWTIncSetBuildSizeAndTextAddr`. The BWT
+/// and its auxiliary tables may be changed only by successful calls to this
+/// function. `packedText` must hold the next `numChar` bases, with a nonzero
+/// length within the build size and the remaining input. After the first
+/// call, the length must be a multiple of `CHAR_PER_WORD`.
+pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io::Result<()> {
     let mergedBwtSizeInWord = BWTResidentSizeInWord(bwtInc.bwt.textLength + numChar);
     let mergedOccSizeInWord = BWTOccValueMinorSizeInWord(bwtInc.bwt.textLength + numChar);
     initializeVAL_bg(
@@ -1805,8 +1868,7 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
 
     if bwtInc.bwt.textLength == 0 {
         let num_items = numChar as usize + 1;
-        let mut seq = uninit_vec::<u64>(num_items);
-        let mut relativeRank = uninit_vec::<u64>(num_items);
+        let mut relativeRank = vec![0u64; num_items];
 
         BWTIncPutPackedTextToRank(
             &bwtInc.packedText,
@@ -1818,13 +1880,26 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
         firstCharInThisIteration = relativeRank[0] as u32;
         relativeRank[numChar as usize] = 0;
 
-        let qs_v = as_qsint_slice_mut(&mut relativeRank[..numChar as usize + 1]);
-        let qs_i = as_qsint_slice_mut(&mut seq[..numChar as usize + 1]);
-        QSufSortSuffixSort(qs_v, qs_i, numChar as i64, ALPHABET_SIZE as i64 - 1, 0, 0);
+        if numChar < ALPHABET_SIZE as u64 {
+            // QSufSort's initial transform needs space for the input alphabet
+            // in a work array sized by the number of characters. Rank these
+            // tiny suffixes directly, with the empty suffix first.
+            let mut suffixes = [0, 1, 2, 3];
+            let suffixes = &mut suffixes[..num_items];
+            let text = &relativeRank[..numChar as usize];
+            suffixes.sort_unstable_by(|&left, &right| text[left..].cmp(&text[right..]));
+            for (rank, &start) in suffixes.iter().enumerate() {
+                relativeRank[start] = rank as u64;
+            }
+        } else {
+            let mut seq = vec![0u64; num_items];
+            let qs_v = as_qsint_slice_mut(&mut relativeRank);
+            let qs_i = as_qsint_slice_mut(&mut seq);
+            QSufSortSuffixSort(qs_v, qs_i, numChar as i64, ALPHABET_SIZE as i64 - 1, 0, 0);
+        }
         newInverseSa0 = relativeRank[0];
-        drop(seq);
 
-        mergedBwt = uninit_vec::<u32>(mergedBwtSizeInWord as usize + 1);
+        mergedBwt = vec![0u32; mergedBwtSizeInWord as usize + 1];
         initializeVAL(&mut mergedBwt, mergedBwtSizeInWord, 0);
         BWTIncBuildPackedBwt(
             &relativeRank,
@@ -1837,9 +1912,9 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
         bwtInc.firstCharInLastIteration = ALPHABET_SIZE as u32;
     } else {
         let num_items = numChar as usize + 1;
-        let mut sortedRank = uninit_vec::<u64>(num_items);
-        let mut seq = uninit_vec::<u64>(num_items);
-        let mut relativeRank = uninit_vec::<u64>(num_items);
+        let mut sortedRank = vec![0u64; num_items];
+        let mut seq = vec![0u64; num_items];
+        let mut relativeRank = vec![0u64; num_items];
 
         firstCharInThisIteration = bwtInc.packedText[0] >> (BITS_IN_WORD - BIT_PER_CHAR);
 
@@ -1854,15 +1929,18 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
         bwtInc.cumulativeCountInCurrentBuild[3] += bwtInc.cumulativeCountInCurrentBuild[2];
         bwtInc.cumulativeCountInCurrentBuild[4] += bwtInc.cumulativeCountInCurrentBuild[3];
 
-        let oldInverseSa0RelativeRank = BWTIncGetAbsoluteRank(
-            &bwtInc.bwt,
-            &mut sortedRank,
-            &mut seq,
-            &bwtInc.packedText,
-            numChar,
-            &bwtInc.cumulativeCountInCurrentBuild,
-            bwtInc.firstCharInLastIteration,
-        );
+        // These entry buffers include the additional suffix from the previous block.
+        let oldInverseSa0RelativeRank = unsafe {
+            BWTIncGetAbsoluteRank(
+                &bwtInc.bwt,
+                &mut sortedRank,
+                &mut seq,
+                &bwtInc.packedText,
+                numChar,
+                &bwtInc.cumulativeCountInCurrentBuild,
+                bwtInc.firstCharInLastIteration,
+            )
+        };
 
         for i in 0..ALPHABET_SIZE {
             let lo = bwtInc.cumulativeCountInCurrentBuild[i];
@@ -1891,14 +1969,17 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
             }
         }
 
-        BWTIncBuildRelativeRank(
-            &mut sortedRank,
-            &mut seq,
-            &mut relativeRank,
-            numChar,
-            bwtInc.bwt.inverseSa0,
-            &bwtInc.cumulativeCountInCurrentBuild,
-        );
+        // Each bucket was sorted above using the same cumulative counts.
+        unsafe {
+            BWTIncBuildRelativeRank(
+                &mut sortedRank,
+                &mut seq,
+                &mut relativeRank,
+                numChar,
+                bwtInc.bwt.inverseSa0,
+                &bwtInc.cumulativeCountInCurrentBuild,
+            )
+        };
         assert_eq!(relativeRank[numChar as usize], oldInverseSa0RelativeRank);
 
         let qs_v = as_qsint_slice_mut(&mut relativeRank[..numChar as usize + 1]);
@@ -1910,7 +1991,7 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
         newInverseSa0 = sortedRank[newInverseSa0RelativeRank as usize] + newInverseSa0RelativeRank;
         sortedRank[newInverseSa0RelativeRank as usize] = 0;
 
-        let mut insertBwt = uninit_vec::<u32>(numChar as usize + 1);
+        let mut insertBwt = vec![0u32; numChar as usize + 1];
         BWTIncBuildBwt(
             &mut insertBwt,
             &relativeRank,
@@ -1919,17 +2000,20 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
         );
         drop(relativeRank);
 
-        mergedBwt = uninit_vec::<u32>(mergedBwtSizeInWord as usize + 2);
+        mergedBwt = vec![0u32; mergedBwtSizeInWord as usize + 2];
         let mut oldBwt = std::mem::take(&mut bwtInc.bwt.bwtCode);
         oldBwt.resize(oldBwt.len() + 2, 0);
-        BWTIncMergeBwt(
-            &sortedRank,
-            &oldBwt,
-            &insertBwt,
-            &mut mergedBwt,
-            bwtInc.bwt.textLength,
-            numChar,
-        );
+        // Both packed buffers have guard words for the merge's unaligned accesses.
+        unsafe {
+            BWTIncMergeBwt(
+                &sortedRank,
+                &oldBwt,
+                &insertBwt,
+                &mut mergedBwt,
+                bwtInc.bwt.textLength,
+                numChar,
+            )
+        };
     }
 
     bwtInc.bwt.textLength += numChar;
@@ -1960,8 +2044,9 @@ pub fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) {
         bwtInc.cumulativeCountInCurrentBuild[4] - (bwtInc.firstCharInLastIteration <= 3) as u64;
 
     bwtInc.firstCharInLastIteration = firstCharInThisIteration;
-    BWTIncSetBuildSizeAndTextAddr(bwtInc);
+    BWTIncSetBuildSizeAndTextAddr(bwtInc)?;
     bwtInc.numberOfIterationDone += 1;
+    Ok(())
 }
 
 /// Original C global function `BWTIncConstructFromPacked` from `minibwa/bwtgen.c:1427`.
@@ -1971,48 +2056,76 @@ pub fn BWTIncConstructFromPacked(
     incMaxBuildSize: bgint_t,
 ) -> std::io::Result<BWTInc> {
     let inputFileName = c_path(inputFileName);
-    let mut fp = match std::fs::File::open(&inputFileName) {
-        Ok(fp) => fp,
-        Err(err) => {
-            let reason = err
-                .raw_os_error()
-                .map(c_strerror)
-                .unwrap_or_else(|| err.to_string());
-            eprintln!(
+    let mut fp = std::fs::File::open(&inputFileName).map_err(|error| {
+        path_error(&inputFileName, error, |path, reason| {
+            format!(
                 "BWTIncConstructFromPacked() : Cannot open {} : {}",
-                inputFileName.display(),
+                path.display(),
                 reason
-            );
-            std::process::exit(1);
-        }
-    };
+            )
+        })
+    })?;
     use std::io::{Read, Seek};
 
-    if fp.seek(std::io::SeekFrom::End(-1)).is_err() {
-        eprintln!(
-            "BWTIncConstructFromPacked() : Can't seek on {} : {}",
-            inputFileName.display(),
-            c_strerror(einval())
-        );
-        std::process::exit(1);
-    }
-    let packedFileLen = match fp.stream_position() {
-        Ok(pos) => pos,
-        Err(_) => bwt_packed_seek_error_and_exit(&inputFileName),
+    let packedFileLen = fp
+        .seek(std::io::SeekFrom::End(-1))
+        .map_err(|_| packed_seek_error(&inputFileName))?;
+    let read_error = |error| {
+        path_error(&inputFileName, error, |path, reason| {
+            format!(
+                "BWTIncConstructFromPacked() : Can't read from {} : {}",
+                path.display(),
+                reason
+            )
+        })
     };
     let mut last = [0u8; 1];
-    if let Err(err) = fp.read_exact(&mut last) {
-        bwt_packed_read_error_and_exit(&inputFileName, err);
-    }
+    fp.read_exact(&mut last).map_err(read_error)?;
     let lastByteLength = last[0] as u32;
-    let totalTextLength = TextLengthFromBytePacked(packedFileLen, BIT_PER_CHAR, lastByteLength);
+    if packedFileLen == 0 || lastByteLength >= CHAR_PER_BYTE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "invalid packed reference trailer in '{}'",
+                inputFileName.display()
+            ),
+        ));
+    }
+    let totalTextLength = (packedFileLen - 1)
+        .checked_mul(u64::from(CHAR_PER_BYTE))
+        .and_then(|full_bases| full_bases.checked_add(u64::from(lastByteLength)))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "packed reference length exceeds BWT construction capacity",
+            )
+        })?;
+    let supported_size = 1..=u64::from(u32::MAX);
+    if !supported_size.contains(&initialMaxBuildSize) || !supported_size.contains(&incMaxBuildSize)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BWT block sizes must be positive 32-bit integers",
+        ));
+    }
+    if totalTextLength == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BWT construction requires a nonempty packed reference",
+        ));
+    }
 
     let mut bwtInc = BWTIncCreate(
         totalTextLength,
         initialMaxBuildSize as u32,
         incMaxBuildSize as u32,
     );
-    BWTIncSetBuildSizeAndTextAddr(&mut bwtInc);
+    if totalTextLength < CHAR_PER_WORD && initialMaxBuildSize >= CHAR_PER_WORD {
+        // The build window is word-sized even when the entire input fits in
+        // a partial word. The first read below still uses the actual length.
+        bwtInc.initialMaxBuildSize = CHAR_PER_WORD;
+    }
+    BWTIncSetBuildSizeAndTextAddr(&mut bwtInc)?;
 
     let mut textToLoad = if bwtInc.buildSize > totalTextLength {
         totalTextLength
@@ -2028,18 +2141,17 @@ pub fn BWTIncConstructFromPacked(
         0,
     );
     bwtInc.textBuffer.resize(textSizeInByte as usize + 1, 0);
-    bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte + 2);
-    if let Err(err) = fp.read_exact(&mut bwtInc.textBuffer) {
-        bwt_packed_read_error_and_exit(&inputFileName, err);
-    }
-    bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte + 1);
+    bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte + 2)?;
+    fp.read_exact(&mut bwtInc.textBuffer).map_err(read_error)?;
+    bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte + 1)?;
     ConvertBytePackedToWordPacked(
         &bwtInc.textBuffer,
         &mut bwtInc.packedText,
         ALPHABET_SIZE as u32,
         textToLoad,
     );
-    BWTIncConstruct(&mut bwtInc, textToLoad);
+    // The final partial word is loaded first. The remaining input is word-aligned.
+    unsafe { BWTIncConstruct(&mut bwtInc, textToLoad) }?;
 
     let mut processedTextLength = textToLoad;
     while processedTextLength < totalTextLength {
@@ -2054,18 +2166,17 @@ pub fn BWTIncConstructFromPacked(
             0,
         );
         bwtInc.textBuffer.resize(textSizeInByte as usize, 0);
-        bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte);
-        if let Err(err) = fp.read_exact(&mut bwtInc.textBuffer) {
-            bwt_packed_read_error_and_exit(&inputFileName, err);
-        }
-        bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte);
+        bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte)?;
+        fp.read_exact(&mut bwtInc.textBuffer).map_err(read_error)?;
+        bwt_packed_seek_back(&mut fp, &inputFileName, textSizeInByte)?;
         ConvertBytePackedToWordPacked(
             &bwtInc.textBuffer,
             &mut bwtInc.packedText,
             ALPHABET_SIZE as u32,
             textToLoad,
         );
-        BWTIncConstruct(&mut bwtInc, textToLoad);
+        // The build window and remaining input are both word-aligned.
+        unsafe { BWTIncConstruct(&mut bwtInc, textToLoad) }?;
         processedTextLength += textToLoad;
         if bwtInc.numberOfIterationDone % 10 == 0 {
             eprintln!(
@@ -2097,40 +2208,41 @@ pub fn BWTSaveBwtCodeAndOcc(
     occValueFileName: Option<&std::path::Path>,
 ) -> std::io::Result<()> {
     let bwtFileName = c_path(bwtFileName);
-    let bwtFile = match std::fs::File::create(&bwtFileName) {
-        Ok(file) => file,
-        Err(err) => {
-            let reason = err
-                .raw_os_error()
-                .map(c_strerror)
-                .unwrap_or_else(|| err.to_string());
-            eprintln!(
+    let bwtFile = std::fs::File::create(&bwtFileName).map_err(|error| {
+        path_error(&bwtFileName, error, |path, reason| {
+            format!(
                 "BWTSaveBwtCodeAndOcc(): Cannot open {} for writing: {}",
-                bwtFileName.display(),
+                path.display(),
                 reason
-            );
-            std::process::exit(1);
-        }
-    };
+            )
+        })
+    })?;
     let mut bwtFile = std::io::BufWriter::with_capacity(64 * 1024, bwtFile);
     let bwtLength = BWTFileSizeInWord(bwt.textLength);
     use std::io::Write;
-    if let Err(err) = bwtFile.write_all(&bwt.inverseSa0.to_le_bytes()) {
-        bwt_save_error_and_exit(&bwtFileName, err);
-    }
+    let write_error = |error| {
+        path_error(&bwtFileName, error, |path, reason| {
+            format!(
+                "BWTSaveBwtCodeAndOcc(): Error writing to {} : {}",
+                path.display(),
+                reason
+            )
+        })
+    };
+    bwtFile
+        .write_all(&bwt.inverseSa0.to_le_bytes())
+        .map_err(write_error)?;
     for i in 1..=ALPHABET_SIZE {
-        if let Err(err) = bwtFile.write_all(&bwt.cumulativeFreq[i].to_le_bytes()) {
-            bwt_save_error_and_exit(&bwtFileName, err);
-        }
+        bwtFile
+            .write_all(&bwt.cumulativeFreq[i].to_le_bytes())
+            .map_err(write_error)?;
     }
     for &word in bwt.bwtCode.iter().take(bwtLength as usize) {
-        if let Err(err) = bwtFile.write_all(&word.to_le_bytes()) {
-            bwt_save_error_and_exit(&bwtFileName, err);
-        }
+        bwtFile
+            .write_all(&word.to_le_bytes())
+            .map_err(write_error)?;
     }
-    if let Err(err) = bwtFile.flush() {
-        bwt_save_error_and_exit(&bwtFileName, err);
-    }
+    bwtFile.flush().map_err(write_error)?;
     let _ = occValueFileName;
     Ok(())
 }
@@ -2141,6 +2253,12 @@ pub fn mb_bwtgen(
     fn_bwt: &std::path::Path,
     block_size: i32,
 ) -> std::io::Result<()> {
+    if block_size <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "BWT construction requires a positive block size",
+        ));
+    }
     let fn_pac = c_path(fn_pac);
     let fn_bwt = c_path(fn_bwt);
     let bwtInc = BWTIncConstructFromPacked(&fn_pac, block_size as u64, block_size as u64)?;

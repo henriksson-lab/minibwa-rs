@@ -1,13 +1,14 @@
 #![allow(unused_variables, dead_code, non_snake_case, unreachable_code)]
 
 use crate::ksw2::{
-    ksw_apply_zdrop, ksw_backtrack, ksw_extz_t, ksw_reset_extz, KSW_EZ_APPROX_DROP,
-    KSW_EZ_APPROX_MAX, KSW_EZ_EXTZ_ONLY, KSW_EZ_GENERIC_SC, KSW_EZ_REV_CIGAR, KSW_EZ_RIGHT,
-    KSW_EZ_SCORE_ONLY, KSW_NEG_INF,
+    ksw_apply_zdrop, ksw_backtrack_trace, ksw_extz_t, ksw_reset_extz, put_traceback_scratch,
+    take_traceback_scratch, KSW_EZ_APPROX_DROP, KSW_EZ_APPROX_MAX, KSW_EZ_EXTZ_ONLY,
+    KSW_EZ_GENERIC_SC, KSW_EZ_REV_CIGAR, KSW_EZ_RIGHT, KSW_EZ_SCORE_ONLY, KSW_NEG_INF,
 };
 #[cfg(not(target_arch = "x86_64"))]
 use crate::s2n_lite;
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 use std::thread::LocalKey;
 
 thread_local! {
@@ -20,9 +21,9 @@ thread_local! {
     static EXTD_S: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static EXTD_SF_QR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static EXTD_H: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
-    static EXTD_P: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static EXTD_OFF: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
-    static EXTD_OFF_END: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static EXTD_P: RefCell<Vec<MaybeUninit<u8>>> = const { RefCell::new(Vec::new()) };
+    static EXTD_OFF: RefCell<Vec<MaybeUninit<i32>>> = const { RefCell::new(Vec::new()) };
+    static EXTD_OFF_END: RefCell<Vec<MaybeUninit<i32>>> = const { RefCell::new(Vec::new()) };
 }
 
 const KSW_TLS_RETAIN_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -38,18 +39,6 @@ fn take_u8(key: &'static LocalKey<RefCell<Vec<u8>>>, len: usize, fill: u8) -> Ve
         let mut v = std::mem::take(&mut *cell.borrow_mut());
         v.clear();
         v.resize(len, fill);
-        v
-    })
-}
-
-#[inline(always)]
-#[allow(clippy::uninit_vec)]
-fn take_u8_uninit(key: &'static LocalKey<RefCell<Vec<u8>>>, len: usize) -> Vec<u8> {
-    key.with(|cell| {
-        let mut v = std::mem::take(&mut *cell.borrow_mut());
-        v.clear();
-        v.reserve(len);
-        unsafe { v.set_len(len) };
         v
     })
 }
@@ -71,18 +60,6 @@ fn take_i32(key: &'static LocalKey<RefCell<Vec<i32>>>, len: usize, fill: i32) ->
         let mut v = std::mem::take(&mut *cell.borrow_mut());
         v.clear();
         v.resize(len, fill);
-        v
-    })
-}
-
-#[inline(always)]
-#[allow(clippy::uninit_vec)]
-fn take_i32_uninit(key: &'static LocalKey<RefCell<Vec<i32>>>, len: usize) -> Vec<i32> {
-    key.with(|cell| {
-        let mut v = std::mem::take(&mut *cell.borrow_mut());
-        v.clear();
-        v.reserve(len);
-        unsafe { v.set_len(len) };
         v
     })
 }
@@ -161,12 +138,6 @@ unsafe fn loadu128_u8_ptr(ptr: *const u8, offset: usize) -> std::arch::x86_64::_
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn loada128_u8_ptr(ptr: *const u8, offset: usize) -> std::arch::x86_64::__m128i {
-    unsafe { std::arch::x86_64::_mm_load_si128(ptr.add(offset).cast()) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
 unsafe fn storeu128_u8(slice: &mut [u8], offset: usize, value: std::arch::x86_64::__m128i) {
     unsafe { std::arch::x86_64::_mm_storeu_si128(slice.as_mut_ptr().add(offset).cast(), value) }
 }
@@ -175,12 +146,6 @@ unsafe fn storeu128_u8(slice: &mut [u8], offset: usize, value: std::arch::x86_64
 #[inline(always)]
 unsafe fn storeu128_u8_ptr(ptr: *mut u8, offset: usize, value: std::arch::x86_64::__m128i) {
     unsafe { std::arch::x86_64::_mm_storeu_si128(ptr.add(offset).cast(), value) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn storea128_u8_ptr(ptr: *mut u8, offset: usize, value: std::arch::x86_64::__m128i) {
-    unsafe { std::arch::x86_64::_mm_store_si128(ptr.add(offset).cast(), value) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -340,10 +305,8 @@ pub fn ksw_extd2_sse(
     let q2_byte = q2 as u8;
     let qe_byte = qe as i8 as u8;
     let qe2_byte = qe2 as i8 as u8;
-    let mut w = w;
-    if w < 0 {
-        w = qlen.max(tlen) as i32;
-    }
+    let full_band = qlen.max(tlen) as i32;
+    let w = if w < 0 { full_band } else { w.min(full_band) };
     let mut max_sc = mat[0] as i32;
     let mut min_sc = mat[1] as i32;
     for &v in mat.iter().take(m * m).skip(1) {
@@ -367,7 +330,7 @@ pub fn ksw_extd2_sse(
     let tlen_ = tlen.div_ceil(16);
     let qlen_ = qlen.div_ceil(16);
     let n_vec_bytes = tlen_ * 16;
-    let n_col_ = ((qlen.min(tlen).min((w + 1).max(0) as usize) + 15) / 16) + 1;
+    let n_col_ = ((qlen.min(tlen).min(w as usize + 1) + 15) / 16) + 1;
     let approx_max = (flag & KSW_EZ_APPROX_MAX) != 0;
     let with_cigar = (flag & KSW_EZ_SCORE_ONLY) == 0;
     let neg_qe = (-qe) as i8 as u8;
@@ -390,21 +353,11 @@ pub fn ksw_extd2_sse(
     } else {
         crate::NoDropVec::new(take_i32(&EXTD_H, n_vec_bytes.max(1), KSW_NEG_INF))
     };
-    let mut p = if with_cigar {
-        crate::NoDropVec::new(take_u8_uninit(&EXTD_P, (qlen + tlen - 1) * n_col_ * 16))
-    } else {
-        crate::NoDropVec::new(take_u8(&EXTD_P, 0, 0))
-    };
-    let mut off = if with_cigar {
-        crate::NoDropVec::new(take_i32_uninit(&EXTD_OFF, qlen + tlen - 1))
-    } else {
-        crate::NoDropVec::new(take_i32(&EXTD_OFF, 0, 0))
-    };
-    let mut off_end = if with_cigar {
-        crate::NoDropVec::new(take_i32_uninit(&EXTD_OFF_END, qlen + tlen - 1))
-    } else {
-        crate::NoDropVec::new(take_i32(&EXTD_OFF_END, 0, 0))
-    };
+    let n_trace_rows = if with_cigar { qlen + tlen - 1 } else { 0 };
+    let mut p = take_traceback_scratch(&EXTD_P, n_trace_rows * n_col_ * 16);
+    let mut off = take_traceback_scratch(&EXTD_OFF, n_trace_rows);
+    let mut off_end = take_traceback_scratch(&EXTD_OFF_END, n_trace_rows);
+    let mut written_rows = 0;
     for t in 0..qlen {
         sf_qr[qr_off + t] = query[qlen - 1 - t];
     }
@@ -516,7 +469,7 @@ pub fn ksw_extd2_sse(
     #[cfg(target_arch = "x86_64")]
     let sf_qr_ptr = sf_qr.as_ptr();
     #[cfg(target_arch = "x86_64")]
-    let p_ptr = p.as_mut_ptr();
+    let p_ptr = p.as_mut_ptr().cast::<u8>();
 
     for r in 0..(qlen + tlen - 1) {
         let r_i32 = r as i32;
@@ -643,8 +596,9 @@ pub fn ksw_extd2_sse(
         let en_block = en / 16;
         debug_assert!(en_block - st_block + 1 <= n_col_ as i32);
         if with_cigar {
-            off[r] = st;
-            off_end[r] = en;
+            off[r].write(st);
+            off_end[r].write(en);
+            written_rows = r + 1;
         }
         #[cfg(target_arch = "x86_64")]
         let mut p_row_idx = r * n_col_ * 16;
@@ -664,13 +618,13 @@ pub fn ksw_extd2_sse(
             let base = block as usize * 16;
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                let old_x = loada128_u8_ptr(x_ptr, base);
-                let old_y = loada128_u8_ptr(y_ptr, base);
-                let old_x2 = loada128_u8_ptr(x2_ptr, base);
-                let old_y2 = loada128_u8_ptr(y2_ptr, base);
-                let old_u = loada128_u8_ptr(u_ptr, base);
-                let old_v = loada128_u8_ptr(v_ptr, base);
-                let s_block = loada128_u8_ptr(s_ptr, base);
+                let old_x = loadu128_u8_ptr(x_ptr, base);
+                let old_y = loadu128_u8_ptr(y_ptr, base);
+                let old_x2 = loadu128_u8_ptr(x2_ptr, base);
+                let old_y2 = loadu128_u8_ptr(y2_ptr, base);
+                let old_u = loadu128_u8_ptr(u_ptr, base);
+                let old_v = loadu128_u8_ptr(v_ptr, base);
+                let s_block = loadu128_u8_ptr(s_ptr, base);
                 let next_x1_v = std::arch::x86_64::_mm_srli_si128::<15>(old_x);
                 let xt1 = std::arch::x86_64::_mm_or_si128(
                     std::arch::x86_64::_mm_slli_si128::<1>(old_x),
@@ -733,8 +687,8 @@ pub fn ksw_extd2_sse(
                     z = max_epi8_native(z, b2);
                 }
                 z = min_epi8_native(z, sc_mch_v_n);
-                storea128_u8_ptr(u_ptr, base, std::arch::x86_64::_mm_sub_epi8(z, vt1));
-                storea128_u8_ptr(v_ptr, base, std::arch::x86_64::_mm_sub_epi8(z, ut));
+                storeu128_u8_ptr(u_ptr, base, std::arch::x86_64::_mm_sub_epi8(z, vt1));
+                storeu128_u8_ptr(v_ptr, base, std::arch::x86_64::_mm_sub_epi8(z, ut));
                 let z_gap = std::arch::x86_64::_mm_sub_epi8(z, q_v_n);
                 let z_gap2 = std::arch::x86_64::_mm_sub_epi8(z, q2_v_n);
                 a = std::arch::x86_64::_mm_sub_epi8(a, z_gap);
@@ -742,29 +696,29 @@ pub fn ksw_extd2_sse(
                 a2 = std::arch::x86_64::_mm_sub_epi8(a2, z_gap2);
                 b2 = std::arch::x86_64::_mm_sub_epi8(b2, z_gap2);
                 if !with_cigar {
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         x_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(max_epi8_native(a, zero_v_n), qe_v_n),
                     );
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         y_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(max_epi8_native(b, zero_v_n), qe_v_n),
                     );
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         x2_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(max_epi8_native(a2, zero_v_n), qe2_v_n),
                     );
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         y2_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(max_epi8_native(b2, zero_v_n), qe2_v_n),
                     );
                 } else if (flag & KSW_EZ_RIGHT) == 0 {
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(a, zero_v_n);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         x_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -777,7 +731,7 @@ pub fn ksw_extd2_sse(
                         std::arch::x86_64::_mm_and_si128(tmp, flag8_v_n),
                     );
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(b, zero_v_n);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         y_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -790,7 +744,7 @@ pub fn ksw_extd2_sse(
                         std::arch::x86_64::_mm_and_si128(tmp, flag16_v_n),
                     );
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(a2, zero_v_n);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         x2_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -803,7 +757,7 @@ pub fn ksw_extd2_sse(
                         std::arch::x86_64::_mm_and_si128(tmp, flag32_v_n),
                     );
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(b2, zero_v_n);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         y2_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -815,10 +769,10 @@ pub fn ksw_extd2_sse(
                         d,
                         std::arch::x86_64::_mm_and_si128(tmp, flag64_v_n),
                     );
-                    storea128_u8_ptr(p_ptr, p_row_idx, d);
+                    storeu128_u8_ptr(p_ptr, p_row_idx, d);
                 } else {
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(zero_v_n, a);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         x_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -831,7 +785,7 @@ pub fn ksw_extd2_sse(
                         std::arch::x86_64::_mm_andnot_si128(tmp, flag8_v_n),
                     );
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(zero_v_n, b);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         y_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -844,7 +798,7 @@ pub fn ksw_extd2_sse(
                         std::arch::x86_64::_mm_andnot_si128(tmp, flag16_v_n),
                     );
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(zero_v_n, a2);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         x2_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -857,7 +811,7 @@ pub fn ksw_extd2_sse(
                         std::arch::x86_64::_mm_andnot_si128(tmp, flag32_v_n),
                     );
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(zero_v_n, b2);
-                    storea128_u8_ptr(
+                    storeu128_u8_ptr(
                         y2_ptr,
                         base,
                         std::arch::x86_64::_mm_sub_epi8(
@@ -869,7 +823,7 @@ pub fn ksw_extd2_sse(
                         d,
                         std::arch::x86_64::_mm_andnot_si128(tmp, flag64_v_n),
                     );
-                    storea128_u8_ptr(p_ptr, p_row_idx, d);
+                    storeu128_u8_ptr(p_ptr, p_row_idx, d);
                 }
                 p_row_idx += 16;
                 continue;
@@ -1006,7 +960,9 @@ pub fn ksw_extd2_sse(
                     };
                     d = s2n_lite::_mm_or_si128(d, s2n_lite::_mm_and_si128(tmp, flag64_v));
                     let p_idx = (r * n_col_ + block as usize - st_block as usize) * 16;
-                    unsafe { store16_at(&mut p, p_idx, d) };
+                    for (dst, byte) in p[p_idx..p_idx + 16].iter_mut().zip(d) {
+                        dst.write(byte);
+                    }
                 } else {
                     let tmp = s2n_lite::_mm_cmpgt_epi8(zero_v, a);
                     unsafe {
@@ -1045,7 +1001,9 @@ pub fn ksw_extd2_sse(
                     };
                     d = s2n_lite::_mm_or_si128(d, s2n_lite::_mm_andnot_si128(tmp, flag64_v));
                     let p_idx = (r * n_col_ + block as usize - st_block as usize) * 16;
-                    unsafe { store16_at(&mut p, p_idx, d) };
+                    for (dst, byte) in p[p_idx..p_idx + 16].iter_mut().zip(d) {
+                        dst.write(byte);
+                    }
                 }
                 x1_lane = old_x_tail;
                 x21_lane = old_x2_tail;
@@ -1183,7 +1141,9 @@ pub fn ksw_extd2_sse(
                 } else {
                     tlen as i32 + qlen as i32 - 1 - r_i32
                 };
-                if r_h + rm * max_sc + end_bonus < ez.max as i32 {
+                if i64::from(r_h) + i64::from(rm) * i64::from(max_sc) + i64::from(end_bonus)
+                    < i64::from(ez.max)
+                {
                     break;
                 }
             }
@@ -1255,55 +1215,33 @@ pub fn ksw_extd2_sse(
 
     if with_cigar {
         let rev_cigar = ((flag & KSW_EZ_REV_CIGAR) != 0) as i32;
-        if ez.zdropped == 0 && (flag & KSW_EZ_EXTZ_ONLY) == 0 {
-            ksw_backtrack(
-                km,
-                1,
-                rev_cigar,
-                0,
-                &p,
-                &off,
-                Some(&off_end),
-                (n_col_ * 16) as i32,
-                tlen as i32 - 1,
-                qlen as i32 - 1,
-                &mut ez.m_cigar,
-                &mut ez.n_cigar,
-                &mut ez.cigar,
-            );
-        } else if (flag & KSW_EZ_EXTZ_ONLY) != 0 && ez.mqe + end_bonus > ez.max as i32 {
+        let endpoint = if ez.zdropped == 0 && (flag & KSW_EZ_EXTZ_ONLY) == 0 {
+            Some((tlen as i32 - 1, qlen as i32 - 1))
+        } else if (flag & KSW_EZ_EXTZ_ONLY) != 0
+            && i64::from(ez.mqe) + i64::from(end_bonus) > i64::from(ez.max)
+        {
             ez.reach_end = 1;
-            ksw_backtrack(
-                km,
-                1,
-                rev_cigar,
-                0,
-                &p,
-                &off,
-                Some(&off_end),
-                (n_col_ * 16) as i32,
-                ez.mqe_t,
-                qlen as i32 - 1,
-                &mut ez.m_cigar,
-                &mut ez.n_cigar,
-                &mut ez.cigar,
-            );
+            Some((ez.mqe_t, qlen as i32 - 1))
         } else if ez.max_t >= 0 && ez.max_q >= 0 {
-            ksw_backtrack(
-                km,
-                1,
-                rev_cigar,
-                0,
-                &p,
-                &off,
-                Some(&off_end),
-                (n_col_ * 16) as i32,
-                ez.max_t,
-                ez.max_q,
-                &mut ez.m_cigar,
-                &mut ez.n_cigar,
-                &mut ez.cigar,
-            );
+            Some((ez.max_t, ez.max_q))
+        } else {
+            None
+        };
+        if let Some((i, j)) = endpoint {
+            // The DP filled every direction in each completed row's offset range.
+            unsafe {
+                ksw_backtrack_trace(
+                    km,
+                    rev_cigar,
+                    &p,
+                    &off[..written_rows],
+                    &off_end[..written_rows],
+                    (n_col_ * 16) as i32,
+                    i,
+                    j,
+                    ez,
+                );
+            }
         }
     }
     put_u8(&EXTD_U, u.into_inner());
@@ -1315,9 +1253,9 @@ pub fn ksw_extd2_sse(
     put_u8(&EXTD_S, s.into_inner());
     put_u8(&EXTD_SF_QR, sf_qr.into_inner());
     put_i32(&EXTD_H, h.into_inner());
-    put_u8(&EXTD_P, p.into_inner());
-    put_i32(&EXTD_OFF, off.into_inner());
-    put_i32(&EXTD_OFF_END, off_end.into_inner());
+    put_traceback_scratch(&EXTD_P, p);
+    put_traceback_scratch(&EXTD_OFF, off);
+    put_traceback_scratch(&EXTD_OFF_END, off_end);
 }
 
 #[cfg(test)]

@@ -111,6 +111,26 @@ fn steal_work_atomic(work: &[AtomicI64], n_threads: i32, n: i64) -> i64 {
     }
 }
 
+fn run_parallel_worker<F>(work: &[AtomicI64], n_threads: i32, n: i64, tid: i32, func: &F)
+where
+    F: Fn(i64, i32) + Sync,
+{
+    loop {
+        let i = work[tid as usize].fetch_add(n_threads as i64, Ordering::Relaxed);
+        if i >= n {
+            break;
+        }
+        func(i, tid);
+    }
+    loop {
+        let i = steal_work_atomic(work, n_threads, n);
+        if i < 0 {
+            break;
+        }
+        func(i, tid);
+    }
+}
+
 /// Parallel `kt_for` with the same work distribution as the original C code.
 pub fn kt_for_parallel<F>(n_threads: i32, func: F, n: i64)
 where
@@ -130,22 +150,31 @@ where
         for tid in 0..n_threads {
             let work = &work;
             let func = &func;
-            scope.spawn(move || {
-                loop {
-                    let i = work[tid as usize].fetch_add(n_threads as i64, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    func(i, tid);
-                }
-                loop {
-                    let i = steal_work_atomic(work, n_threads, n);
-                    if i < 0 {
-                        break;
-                    }
-                    func(i, tid);
-                }
-            });
+            scope.spawn(move || run_parallel_worker(work, n_threads, n, tid, func));
+        }
+    });
+}
+
+/// Run each logical worker once on the supplied pool. Its worker ID remains
+/// exclusive to that task even if the pool has a different number of threads.
+pub(crate) fn kt_for_rayon<F>(pool: &rayon::ThreadPool, n_threads: i32, func: F, n: i64)
+where
+    F: Fn(i64, i32) + Sync,
+{
+    if n <= 0 {
+        return;
+    }
+    let n_threads = n
+        .min(i64::from(n_threads.max(1)))
+        .min(pool.current_num_threads() as i64) as i32;
+    let work = (0..n_threads)
+        .map(|i| AtomicI64::new(i as i64))
+        .collect::<Vec<_>>();
+    let func = &func;
+    pool.scope(|scope| {
+        for tid in 0..n_threads {
+            let work = &work;
+            scope.spawn(move |_| run_parallel_worker(work, n_threads, n, tid, func));
         }
     });
 }
@@ -230,6 +259,30 @@ mod tests {
             (0..17).collect::<Vec<_>>()
         );
         assert!(seen.iter().all(|x| x.1 >= 0 && x.1 < 4));
+    }
+
+    #[test]
+    fn kt_for_rayon_runs_jobs_once_on_the_supplied_pool() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let seen = (0..17).map(|_| AtomicI64::new(0)).collect::<Vec<_>>();
+        for requested_threads in [1, 4] {
+            kt_for_rayon(
+                &pool,
+                requested_threads,
+                |i, tid| {
+                    assert!(pool.current_thread_index().is_some());
+                    assert!((0..requested_threads.min(2)).contains(&tid));
+                    seen[i as usize].fetch_add(1, Ordering::Relaxed);
+                },
+                seen.len() as i64,
+            );
+            assert!(seen
+                .iter()
+                .all(|count| count.swap(0, Ordering::Relaxed) == 1));
+        }
     }
 
     #[test]

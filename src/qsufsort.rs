@@ -259,6 +259,14 @@ pub fn QSufSortInsertSortSplit(
     numSortedChar: i64,
 ) {
     let numItem = highestPos - lowestPos + 1;
+    if numItem == 1 {
+        // A singleton is already ordered, including when it is the sentinel.
+        // Its next rank may lie beyond the logical suffix array.
+        let pos = lowestPos as usize;
+        V[I[pos] as usize] = lowestPos;
+        I[pos] = -1;
+        return;
+    }
     let mut key = vec![0i64; numItem as usize];
     let mut pos = vec![0i64; numItem as usize];
     for i in 0..numItem as usize {

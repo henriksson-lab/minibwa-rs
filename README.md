@@ -103,7 +103,7 @@ and is disabled unless the `bin` feature is requested.
 minibwa-rs = "0.3"
 ```
 
-To build or install the CLI binary, enable the `bin` feature:
+To build or install the CLI binary with mimalloc, enable the `bin` feature:
 
 ```sh
 cargo build --release --features bin
@@ -112,9 +112,8 @@ cargo install minibwa-rs --features bin
 
 `bin` is a convenience feature that bundles `cli` and `mimalloc` (see below).
 The `cli` feature on its own exposes `minibwa_rs::cli` for library users that
-want to embed the command dispatcher instead of spawning a process; enabling
-`cli` alone does **not** pull in mimalloc, so library builds keep control of
-their own allocator.
+want to embed the command dispatcher. It also builds the command-line binary
+with the system allocator.
 
 The packaged CLI binary uses `mimalloc` as its global allocator, supplied via
 the `bin` feature. This is intentional: minibwa's mapping path performs many
@@ -137,15 +136,20 @@ mimalloc = { version = "0.1.50", default-features = false }
 The translated Rust KSW2 alignment path is always used; the crate does not link
 the original C KSW2 kernels.
 
+`validateinput` is off by default. Enable it when you want extra FASTQ
+record checks and scans of packed-index contents. The default build still
+reports I/O errors and rejects incomplete index files.
+
+```sh
+cargo test --features bin,validateinput
+```
+
 ### SIMD and supported architectures
 
-Only `x86_64` is currently supported. The KSW2 alignment kernels
-(`src/ksw2_*_sse.rs`) use SSE2/SSE4.1 intrinsics via
-`std::arch::x86_64` and do not yet have non-x86 fallbacks, so the crate will
-not build on `aarch64`, `riscv64`, etc. The portable SIMD shim in
-`src/s2n_lite.rs` does include scalar emulation for non-x86 targets and could
-be extended to cover the KSW2 helpers; NEON and other native SIMD backends are
-not implemented.
+The KSW2 alignment kernels use native SSE2/SSE4.1 paths on `x86_64`.
+Other architectures use portable paths, including the scalar SIMD emulation in
+`src/s2n_lite.rs`. The library builds for `aarch64-unknown-linux-gnu`.
+Runtime conformance with upstream C is verified on `x86_64`.
 
 For local development from this repository:
 
@@ -226,32 +230,30 @@ For long-running applications, load the index once and pass your own Rayon pool
 down to mapping. This avoids rebuilding a thread pool for every call and lets
 the embedding application own scheduling.
 
+If the application already decodes reads, pass owned batches to
+`map_main::try_mb_map_batches_write`. It uses the same mapping, pairing, and
+output pipeline as the CLI. Keep mates adjacent in each batch and return an
+empty batch at EOF. Enable prefetch for finite inputs to overlap decoding,
+alignment, and output.
+
 ```rust
-use minibwa_rs::{map_main, mbidx, options};
+use minibwa_rs::{map_algo::mb_idx_load, map_main::try_mb_map_file_write, options};
 use rayon::ThreadPoolBuilder;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut opt = options::mb_opt_t::default();
     options::mb_opt_init(&mut opt);
-    opt.n_threads = 4;
+    opt.n_thread = 4;
 
-    let idx = mbidx::mb_idx_load("ref_prefix", 0).expect("failed to load index");
+    let idx = mb_idx_load("ref_prefix", 0)
+        .ok_or_else(|| std::io::Error::other("failed to load index"))?;
     let pool = ThreadPoolBuilder::new()
-        .num_threads(opt.n_threads as usize)
-        .build()
-        .unwrap();
+        .num_threads(opt.n_thread as usize)
+        .build()?;
 
     let mut out = Vec::new();
-    pool.install(|| {
-        map_main::mb_map_file_with_pool(
-            &idx,
-            &mut opt,
-            1,
-            &["reads.fq"],
-            &mut out,
-            Some(&pool),
-        );
-    });
+    try_mb_map_file_write(&opt, &idx, &["reads.fq"], &mut out, None, Some(&pool))?;
+    Ok(())
 }
 ```
 

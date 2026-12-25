@@ -1,9 +1,10 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
+use crate::bseq::append_kseq_line;
+use crate::gzip::open_maybe_gzip;
 use crate::kommon::KOM_NT4_TABLE;
-use flate2::read::MultiGzDecoder;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::mapped_u64::U64Storage;
@@ -131,16 +132,30 @@ pub fn l2b_getseq(l2b: &l2b_t, tid: i64, mut st: i64, mut en: i64, seq: &mut [u8
     if tid < 0 || tid >= l2b.n_ctg as i64 {
         return -1;
     }
-    let ctg = &l2b.ctg[tid as usize];
-    if st < 0 {
-        st = 0;
+    let Some(ctg) = l2b.ctg.get(tid as usize) else {
+        return -1;
+    };
+    st = st.max(0);
+    en = en.min(ctg.len as i64);
+    let len = en.saturating_sub(st);
+    if len <= 0 {
+        return len;
     }
-    if en > ctg.len as i64 {
-        en = ctg.len as i64;
+    let Some(seq) = seq.get_mut(..len as usize) else {
+        return -1;
+    };
+    let Some(start) = (ctg.off as i64).checked_add(st) else {
+        return -1;
+    };
+    let Some(end) = (ctg.off as i64).checked_add(en) else {
+        return -1;
+    };
+    if start < 0 || ((end as u64 - 1) >> 5) >= l2b.pac.len() as u64 {
+        return -1;
     }
-    st += ctg.off as i64;
-    en += ctg.off as i64;
-    let len = (en - st).max(0) as usize;
+    st = start;
+    en = end;
+    let len = len as usize;
     let pac = l2b.pac.as_ptr();
     let seq_ptr = seq.as_mut_ptr();
     let mut pos = st as u64;
@@ -180,9 +195,7 @@ pub fn l2b_getseq(l2b: &l2b_t, tid: i64, mut st: i64, mut en: i64, seq: &mut [u8
             if s < e {
                 let off = (s - st) as usize;
                 let len = (e - s) as usize;
-                unsafe {
-                    std::ptr::write_bytes(seq_ptr.add(off), 4, len);
-                }
+                seq[off..off + len].fill(4);
             }
         }
     }
@@ -398,6 +411,21 @@ pub fn l2b_add_seq(
         }
         l2b.pac[(x >> 5) as usize] |= (c & 3) << ((x & 0x1f) * 2);
     }
+    let end = l2b.tot_len;
+    if mask_len > 0 {
+        l2b.mask.push(l2b_intv_t {
+            st: end - mask_len,
+            en: end,
+        });
+        l2b.n_mask += 1;
+    }
+    if ambi_len > 0 {
+        l2b.ambi.push(l2b_intv_t {
+            st: end - ambi_len,
+            en: end,
+        });
+        l2b.n_ambi += 1;
+    }
     l2b.m_mask = l2b.mask.capacity() as u64;
     l2b.m_ambi = l2b.ambi.capacity() as u64;
 }
@@ -471,10 +499,24 @@ fn c_string_prefix(bytes: &[u8]) -> &[u8] {
 }
 
 fn c_path<P: AsRef<Path>>(path: P) -> PathBuf {
-    PathBuf::from(
-        String::from_utf8_lossy(c_string_prefix(path.as_ref().to_string_lossy().as_bytes()))
-            .into_owned(),
-    )
+    let path = path.as_ref();
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        OsStr::from_bytes(&bytes[..end]).into()
+    }
+    #[cfg(not(unix))]
+    {
+        let lossy = path.to_string_lossy();
+        lossy
+            .split_once('\0')
+            .map_or(lossy.as_ref(), |p| p.0)
+            .into()
+    }
 }
 
 fn c_str_len(s: &str) -> usize {
@@ -505,16 +547,16 @@ fn read_kseq_record<R: BufRead + ?Sized>(
     reader: &mut R,
     last_char: &mut Option<u8>,
 ) -> io::Result<Option<KseqRecord>> {
-    match last_char.take() {
-        Some(_) => {}
+    let start = match last_char.take() {
+        Some(start) => start,
         None => loop {
             match read_one(reader)? {
-                Some(b'>' | b'@') => break,
+                Some(start @ (b'>' | b'@')) => break start,
                 Some(_) => continue,
                 None => return Ok(None),
             }
         },
-    }
+    };
 
     let mut header = Vec::new();
     reader.read_until(b'\n', &mut header)?;
@@ -524,6 +566,13 @@ fn read_kseq_record<R: BufRead + ?Sized>(
         .position(|&b| is_c_isspace_byte(b))
         .unwrap_or(header.len());
     let name = c_string_prefix(&header[..split]).to_vec();
+    #[cfg(feature = "validateinput")]
+    if name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty reference record name",
+        ));
+    }
     let comment = if split < header.len() {
         let comm = c_string_prefix(&header[split + 1..]).to_vec();
         if comm.is_empty() {
@@ -536,72 +585,75 @@ fn read_kseq_record<R: BufRead + ?Sized>(
     };
 
     let mut seq = Vec::new();
-    let mut c = loop {
-        match read_one(reader)? {
-            Some(b'\n' | b'\r') => continue,
-            other => break other,
-        }
-    };
+    let mut line = Vec::new();
+    let mut c = read_one(reader)?;
     while let Some(ch) = c {
         match ch {
             b'>' | b'@' => {
                 *last_char = Some(ch);
-                return Ok(Some(KseqRecord { name, comment, seq }));
+                break;
             }
             b'+' => {
-                let mut discard = Vec::new();
-                reader.read_until(b'\n', &mut discard)?;
-                let mut qual_len = 0usize;
-                while qual_len < seq.len() {
-                    let mut qline = Vec::new();
-                    if reader.read_until(b'\n', &mut qline)? == 0 {
-                        return Ok(None);
+                line.clear();
+                reader.read_until(b'\n', &mut line)?;
+                let mut qual = Vec::new();
+                while qual.len() < seq.len() {
+                    line.clear();
+                    if reader.read_until(b'\n', &mut line)? == 0 {
+                        return malformed_reference_quality();
                     }
-                    qual_len += strip_line_ending(qline).len();
+                    append_kseq_line(&mut qual, &line);
                 }
-                if qual_len != seq.len() {
-                    return Ok(None);
+                if qual.len() != seq.len() {
+                    return malformed_reference_quality();
                 }
                 return Ok(Some(KseqRecord { name, comment, seq }));
             }
-            b'\n' | b'\r' => {}
+            b'\n' => {}
             _ => {
-                seq.push(ch);
-                let mut rest = Vec::new();
-                reader.read_until(b'\n', &mut rest)?;
-                seq.extend_from_slice(&strip_line_ending(rest));
+                line.clear();
+                line.push(ch);
+                reader.read_until(b'\n', &mut line)?;
+                append_kseq_line(&mut seq, &line);
             }
         }
         c = read_one(reader)?;
     }
+    if cfg!(feature = "validateinput") && start == b'@' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reference FASTQ record is missing the '+' separator",
+        ));
+    }
     Ok(Some(KseqRecord { name, comment, seq }))
 }
 
-/// Original C global function `l2b_import` from `minibwa/l2bit.c:175`.
-pub fn l2b_import<P: AsRef<Path>>(fn_: P, seed: u64) -> Option<l2b_t> {
+fn malformed_reference_quality() -> io::Result<Option<KseqRecord>> {
+    if cfg!(feature = "validateinput") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reference FASTQ sequence and quality lengths differ",
+        ));
+    }
+    Ok(None)
+}
+
+/// Import a reference from FASTA or FASTQ, preserving file and read errors.
+pub fn try_l2b_import<P: AsRef<Path>>(fn_: P, seed: u64) -> io::Result<l2b_t> {
     let fn_ = c_path(fn_);
     let path = fn_.to_string_lossy();
-    let raw: Box<dyn Read> = if path == "-" {
+    let raw: Box<dyn Read + Send> = if path == "-" {
         Box::new(io::stdin())
     } else {
-        Box::new(File::open(&fn_).ok()?)
+        Box::new(File::open(&fn_)?)
     };
-    let mut buffered = BufReader::with_capacity(1 << 20, raw);
-    let is_gzip = buffered.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]);
-    let mut reader: Box<dyn BufRead> = if is_gzip {
-        Box::new(BufReader::with_capacity(
-            1 << 20,
-            MultiGzDecoder::new(buffered),
-        ))
-    } else {
-        Box::new(buffered)
-    };
+    let mut reader = open_maybe_gzip(raw, 1 << 20)?;
     let mut l2b = l2b_t::default();
     let mut rng = seed;
     let mut last_char = None;
     let mut names = Vec::new();
     let mut comments = Vec::new();
-    while let Some(mut rec) = read_kseq_record(&mut *reader, &mut last_char).ok()? {
+    while let Some(mut rec) = read_kseq_record(&mut *reader, &mut last_char)? {
         l2b_format_seq(rec.seq.len() as u64, &mut rec.seq, &mut rng);
         l2b_add_seq_bytes(
             &mut l2b,
@@ -615,7 +667,12 @@ pub fn l2b_import<P: AsRef<Path>>(fn_: P, seed: u64) -> Option<l2b_t> {
         comments.push(rec.comment);
     }
     l2b_collate_raw(&mut l2b, &names, &comments);
-    Some(l2b)
+    Ok(l2b)
+}
+
+/// Original C global function `l2b_import` from `minibwa/l2bit.c:175`.
+pub fn l2b_import<P: AsRef<Path>>(fn_: P, seed: u64) -> Option<l2b_t> {
+    try_l2b_import(fn_, seed).ok()
 }
 
 /// Original C global function `l2b_destroy` from `minibwa/l2bit.c:196`.
@@ -623,17 +680,14 @@ pub fn l2b_destroy(l2b: Option<l2b_t>) {
     drop(l2b);
 }
 
-/// Original C global function `l2b_save` from `minibwa/l2bit.c:202`.
-pub fn l2b_save<P: AsRef<Path>>(fn_: P, l2b: &l2b_t) -> i32 {
+/// Save a packed reference and return any open, write or flush error.
+pub fn try_l2b_save<P: AsRef<Path>>(fn_: P, l2b: &l2b_t) -> io::Result<()> {
     let fn_ = c_path(fn_);
     let path = fn_.to_string_lossy();
     let mut fp: Box<dyn Write> = if path == "-" {
         Box::new(BufWriter::with_capacity(1 << 20, io::stdout()))
     } else {
-        match File::create(&fn_) {
-            Ok(fp) => Box::new(BufWriter::with_capacity(1 << 20, fp)),
-            Err(_) => return -1,
-        }
+        Box::new(BufWriter::with_capacity(1 << 20, File::create(&fn_)?))
     };
     let use_cat = l2b_cat_strs_valid(l2b);
     let len_name: u64 = if use_cat {
@@ -654,8 +708,8 @@ pub fn l2b_save<P: AsRef<Path>>(fn_: P, l2b: &l2b_t) -> i32 {
             })
             .sum()
     };
-    let _ = fp.write_all(L2B_MAGIC);
-    let _ = fp.write_all(&0u32.to_le_bytes());
+    fp.write_all(L2B_MAGIC)?;
+    fp.write_all(&0u32.to_le_bytes())?;
     for x in [
         l2b.n_ctg,
         l2b.tot_len,
@@ -665,37 +719,45 @@ pub fn l2b_save<P: AsRef<Path>>(fn_: P, l2b: &l2b_t) -> i32 {
         len_comm,
         l2b.n_pac,
     ] {
-        let _ = fp.write_all(&x.to_le_bytes());
+        fp.write_all(&x.to_le_bytes())?;
     }
     for ctg in &l2b.ctg {
-        let _ = fp.write_all(&ctg.len.to_le_bytes());
+        fp.write_all(&ctg.len.to_le_bytes())?;
     }
     for iv in &l2b.ambi {
-        let _ = fp.write_all(&iv.st.to_le_bytes());
-        let _ = fp.write_all(&iv.en.to_le_bytes());
+        fp.write_all(&iv.st.to_le_bytes())?;
+        fp.write_all(&iv.en.to_le_bytes())?;
     }
     for iv in &l2b.mask {
-        let _ = fp.write_all(&iv.st.to_le_bytes());
-        let _ = fp.write_all(&iv.en.to_le_bytes());
+        fp.write_all(&iv.st.to_le_bytes())?;
+        fp.write_all(&iv.en.to_le_bytes())?;
     }
-    let _ = write_u64_slice_le(&mut fp, &l2b.pac);
+    write_u64_slice_le(&mut fp, &l2b.pac)?;
     if use_cat {
-        let _ = fp.write_all(&l2b.cat_name);
-        let _ = fp.write_all(&l2b.cat_comm);
+        fp.write_all(&l2b.cat_name)?;
+        fp.write_all(&l2b.cat_comm)?;
     } else {
         for ctg in &l2b.ctg {
-            let _ = fp.write_all(c_string_prefix(ctg.name.as_bytes()));
-            let _ = fp.write_all(&[0]);
+            fp.write_all(c_string_prefix(ctg.name.as_bytes()))?;
+            fp.write_all(&[0])?;
         }
         for ctg in &l2b.ctg {
             if let Some(comm) = &ctg.comm {
-                let _ = fp.write_all(c_string_prefix(comm.as_bytes()));
+                fp.write_all(c_string_prefix(comm.as_bytes()))?;
             }
-            let _ = fp.write_all(&[0]);
+            fp.write_all(&[0])?;
         }
     }
-    let _ = fp.flush();
-    0
+    fp.flush()
+}
+
+/// Original C global function `l2b_save` from `minibwa/l2bit.c:202`.
+pub fn l2b_save<P: AsRef<Path>>(fn_: P, l2b: &l2b_t) -> i32 {
+    if try_l2b_save(fn_, l2b).is_ok() {
+        0
+    } else {
+        -1
+    }
 }
 
 fn l2b_cat_strs_valid(l2b: &l2b_t) -> bool {
@@ -744,59 +806,59 @@ fn write_u64_slice_le<W: Write + ?Sized>(writer: &mut W, words: &[u64]) -> std::
     }
 }
 
-fn read_intv_vec_le<R: Read + ?Sized>(reader: &mut R, n: u64) -> Option<Vec<l2b_intv_t>> {
-    let n = n as usize;
-    let mut v = Vec::<l2b_intv_t>::with_capacity(n);
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            v.as_mut_ptr() as *mut u8,
-            n.checked_mul(std::mem::size_of::<l2b_intv_t>())?,
-        )
-    };
+fn read_intv_vec_le<R: Read + ?Sized>(reader: &mut R, n: usize) -> Option<Vec<l2b_intv_t>> {
+    let byte_len = n.checked_mul(std::mem::size_of::<l2b_intv_t>())?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, l2b_intv_t::default());
+    let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), byte_len) };
     reader.read_exact(bytes).ok()?;
-    unsafe {
-        v.set_len(n);
-    }
     #[cfg(target_endian = "big")]
-    {
-        for x in &mut v {
-            x.st = u64::from_le(x.st);
-            x.en = u64::from_le(x.en);
-        }
+    for x in &mut v {
+        x.st = u64::from_le(x.st);
+        x.en = u64::from_le(x.en);
     }
     Some(v)
 }
 
-fn read_prefix_or_eof<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) {
-    let _ = reader.read(buf);
-}
-
-/// Original C global function `l2b_load` from `minibwa/l2bit.c:234`.
-pub fn l2b_load<P: AsRef<Path>>(fn_: P) -> Option<l2b_t> {
-    let fn_ = c_path(fn_);
-    let path = fn_.to_string_lossy();
-    let mut fp: Box<dyn Read> = if path == "-" {
-        Box::new(io::stdin())
-    } else {
-        Box::new(File::open(&fn_).ok()?)
-    };
-    let mut magic = [0u8; 4];
-    fp.read_exact(&mut magic).ok()?;
-    if &magic != L2B_MAGIC {
+fn read_l2b_names(l2b: &mut l2b_t) -> Option<()> {
+    let mut names = l2b.cat_name.split_inclusive(|&byte| byte == 0);
+    let mut comments = l2b.cat_comm.split_inclusive(|&byte| byte == 0);
+    for ctg in &mut l2b.ctg {
+        let name = names.next()?.strip_suffix(&[0])?;
+        let comment = comments.next()?.strip_suffix(&[0])?;
+        ctg.name = String::from_utf8_lossy(name).into_owned();
+        ctg.comm = (!comment.is_empty()).then(|| String::from_utf8_lossy(comment).into_owned());
+    }
+    if names.next().is_some() || comments.next().is_some() {
         return None;
     }
-    let mut dummy = [0u8; 4];
-    read_prefix_or_eof(&mut *fp, &mut dummy);
-    let mut hdr = [0u8; 56];
-    read_prefix_or_eof(&mut *fp, &mut hdr);
-    let mut fields = [0u64; 7];
-    for i in 0..7usize {
-        fields[i] = u64::from_le_bytes(hdr[i * 8..i * 8 + 8].try_into().unwrap());
+    Some(())
+}
+
+fn parse_l2b_header(bytes: &[u8]) -> Option<(l2b_t, usize, usize, usize)> {
+    if bytes.len() < 64 || &bytes[..4] != L2B_MAGIC {
+        return None;
     }
-    let (n_ctg, tot_len, n_ambi, n_mask, len_name, len_comm, n_pac) = (
-        fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
-    );
-    let mut l2b = l2b_t {
+    let mut fields = [0u64; 7];
+    for (out, word) in fields.iter_mut().zip(bytes[8..64].chunks_exact(8)) {
+        *out = u64::from_le_bytes(word.try_into().unwrap());
+    }
+    let [n_ctg, tot_len, n_ambi, n_mask, len_name, len_comm, n_pac] = fields;
+    if tot_len > (i64::MAX as u64) / 4
+        || n_ctg > len_name
+        || n_ctg > len_comm
+        || n_pac != tot_len.div_ceil(32)
+    {
+        return None;
+    }
+    let file_size = 64u64
+        .checked_add(n_ctg.checked_mul(8)?)?
+        .checked_add(n_ambi.checked_add(n_mask)?.checked_mul(16)?)?
+        .checked_add(n_pac.checked_mul(8)?)?
+        .checked_add(len_name)?
+        .checked_add(len_comm)?;
+    let l2b = l2b_t {
         tot_len,
         n_ctg,
         m_ctg: n_ctg,
@@ -808,61 +870,86 @@ pub fn l2b_load<P: AsRef<Path>>(fn_: P) -> Option<l2b_t> {
         m_mask: n_mask,
         ..Default::default()
     };
+    Some((
+        l2b,
+        usize::try_from(len_name).ok()?,
+        usize::try_from(len_comm).ok()?,
+        usize::try_from(file_size).ok()?,
+    ))
+}
+
+#[cfg(feature = "validateinput")]
+fn validate_l2b(l2b: &l2b_t) -> Option<()> {
+    for intervals in [&l2b.ambi, &l2b.mask] {
+        let mut end = 0;
+        for interval in intervals {
+            if interval.st < end || interval.st >= interval.en || interval.en > l2b.tot_len {
+                return None;
+            }
+            end = interval.en;
+        }
+    }
+    Some(())
+}
+
+fn read_l2b<R: Read>(mut fp: R, file_size: Option<u64>) -> Option<l2b_t> {
+    let mut header = [0u8; 64];
+    fp.read_exact(&mut header).ok()?;
+    let (mut l2b, len_name, len_comm, expected_size) = parse_l2b_header(&header)?;
+    if file_size.is_some_and(|size| size < expected_size as u64) {
+        return None;
+    }
+    l2b.ctg.try_reserve_exact(l2b.n_ctg as usize).ok()?;
     let mut off = 0u64;
-    for _ in 0..n_ctg {
+    for _ in 0..l2b.n_ctg {
         let mut len_buf = [0u8; 8];
-        read_prefix_or_eof(&mut *fp, &mut len_buf);
+        fp.read_exact(&mut len_buf).ok()?;
         let len = u64::from_le_bytes(len_buf);
         l2b.ctg.push(l2b_ctg_t {
-            name: String::new(),
-            comm: None,
             len,
             off,
+            ..Default::default()
         });
-        off += len;
+        off = off.checked_add(len)?;
     }
-    if off != tot_len {
+    if off != l2b.tot_len {
         return None;
     }
-    l2b.ambi = read_intv_vec_le(&mut *fp, n_ambi)?;
-    l2b.mask = read_intv_vec_le(&mut *fp, n_mask)?;
-    let mut pac = Vec::with_capacity(n_pac as usize);
+    l2b.ambi = read_intv_vec_le(&mut fp, l2b.n_ambi as usize)?;
+    l2b.mask = read_intv_vec_le(&mut fp, l2b.n_mask as usize)?;
+    let mut pac = Vec::new();
+    pac.try_reserve_exact(l2b.n_pac as usize).ok()?;
+    pac.resize(l2b.n_pac as usize, 0u64);
     let pac_bytes =
-        unsafe { std::slice::from_raw_parts_mut(pac.as_mut_ptr() as *mut u8, n_pac as usize * 8) };
+        unsafe { std::slice::from_raw_parts_mut(pac.as_mut_ptr().cast(), l2b.n_pac as usize * 8) };
     fp.read_exact(pac_bytes).ok()?;
-    unsafe {
-        pac.set_len(n_pac as usize);
-    }
     #[cfg(target_endian = "big")]
-    {
-        for x in &mut pac {
-            *x = u64::from_le(*x);
-        }
+    for x in &mut pac {
+        *x = u64::from_le(*x);
     }
     l2b.pac = pac.into();
-    l2b.cat_name = vec![0; len_name as usize];
-    l2b.cat_comm = vec![0; len_comm as usize];
+    l2b.cat_name.try_reserve_exact(len_name).ok()?;
+    l2b.cat_comm.try_reserve_exact(len_comm).ok()?;
+    l2b.cat_name.resize(len_name, 0);
+    l2b.cat_comm.resize(len_comm, 0);
     fp.read_exact(&mut l2b.cat_name).ok()?;
     fp.read_exact(&mut l2b.cat_comm).ok()?;
-    let mut p_name = 0usize;
-    let mut p_comm = 0usize;
-    for i in 0..n_ctg as usize {
-        let name_end = p_name + l2b.cat_name[p_name..].iter().position(|&b| b == 0)?;
-        l2b.ctg[i].name = String::from_utf8_lossy(&l2b.cat_name[p_name..name_end]).into_owned();
-        p_name = name_end + 1;
-        if l2b.cat_comm[p_comm] != 0 {
-            let comm_end = p_comm + l2b.cat_comm[p_comm..].iter().position(|&b| b == 0)?;
-            l2b.ctg[i].comm =
-                Some(String::from_utf8_lossy(&l2b.cat_comm[p_comm..comm_end]).into_owned());
-            p_comm = comm_end + 1;
-        } else {
-            p_comm += 1;
-        }
-    }
-    if p_name != len_name as usize || p_comm != len_comm as usize {
-        return None;
-    }
+    read_l2b_names(&mut l2b)?;
+    #[cfg(feature = "validateinput")]
+    validate_l2b(&l2b)?;
     Some(l2b)
+}
+
+/// Original C global function `l2b_load` from `minibwa/l2bit.c:234`.
+pub fn l2b_load<P: AsRef<Path>>(fn_: P) -> Option<l2b_t> {
+    let path = c_path(fn_);
+    if path.as_os_str() == "-" {
+        read_l2b(io::stdin().lock(), None)
+    } else {
+        let file = File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        read_l2b(file, metadata.is_file().then(|| metadata.len()))
+    }
 }
 
 /// Original C global function `l2b_mmap` from `minibwa/l2bit.c`.
@@ -879,32 +966,13 @@ pub fn l2b_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<l2b_t> {
         }
         let map = mmap_file(&fn_, preload)?;
         let bytes = map.as_bytes();
-        if bytes.len() < 64 || &bytes[..4] != L2B_MAGIC {
+        let (mut l2b, name_len, comm_len, expected_size) = parse_l2b_header(bytes)?;
+        if bytes.len() < expected_size {
             return None;
         }
-        let mut fields = [0u64; 7];
-        for i in 0..7usize {
-            let start = 8 + i * 8;
-            fields[i] = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
-        }
-        let (n_ctg, tot_len, n_ambi, n_mask, len_name, len_comm, n_pac) = (
-            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
-        );
         let mut off_bytes = 64usize;
-        let mut l2b = l2b_t {
-            tot_len,
-            n_ctg,
-            m_ctg: n_ctg,
-            n_pac,
-            m_pac: n_pac,
-            n_ambi,
-            m_ambi: n_ambi,
-            n_mask,
-            m_mask: n_mask,
-            ..Default::default()
-        };
         let mut ctg_off = 0u64;
-        for _ in 0..n_ctg {
+        for _ in 0..l2b.n_ctg {
             if bytes.len() < off_bytes + 8 {
                 return None;
             }
@@ -916,12 +984,12 @@ pub fn l2b_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<l2b_t> {
                 len,
                 off: ctg_off,
             });
-            ctg_off += len;
+            ctg_off = ctg_off.checked_add(len)?;
         }
-        if ctg_off != tot_len {
+        if ctg_off != l2b.tot_len {
             return None;
         }
-        let ambi_bytes = (n_ambi as usize).checked_mul(16)?;
+        let ambi_bytes = (l2b.n_ambi as usize).checked_mul(16)?;
         if bytes.len() < off_bytes + ambi_bytes {
             return None;
         }
@@ -932,7 +1000,7 @@ pub fn l2b_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<l2b_t> {
             });
         }
         off_bytes += ambi_bytes;
-        let mask_bytes = (n_mask as usize).checked_mul(16)?;
+        let mask_bytes = (l2b.n_mask as usize).checked_mul(16)?;
         if bytes.len() < off_bytes + mask_bytes {
             return None;
         }
@@ -943,34 +1011,17 @@ pub fn l2b_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<l2b_t> {
             });
         }
         off_bytes += mask_bytes;
-        l2b.pac = mapped_u64_slice(Arc::clone(&map), off_bytes, n_pac as usize)?;
-        off_bytes += (n_pac as usize).checked_mul(std::mem::size_of::<u64>())?;
-        let name_len = len_name as usize;
-        let comm_len = len_comm as usize;
+        l2b.pac = mapped_u64_slice(Arc::clone(&map), off_bytes, l2b.n_pac as usize)?;
+        off_bytes += (l2b.n_pac as usize).checked_mul(std::mem::size_of::<u64>())?;
         if bytes.len() < off_bytes + name_len + comm_len {
             return None;
         }
         l2b.cat_name = bytes[off_bytes..off_bytes + name_len].to_vec();
         off_bytes += name_len;
         l2b.cat_comm = bytes[off_bytes..off_bytes + comm_len].to_vec();
-        let mut p_name = 0usize;
-        let mut p_comm = 0usize;
-        for i in 0..n_ctg as usize {
-            let name_end = p_name + l2b.cat_name[p_name..].iter().position(|&b| b == 0)?;
-            l2b.ctg[i].name = String::from_utf8_lossy(&l2b.cat_name[p_name..name_end]).into_owned();
-            p_name = name_end + 1;
-            if l2b.cat_comm[p_comm] != 0 {
-                let comm_end = p_comm + l2b.cat_comm[p_comm..].iter().position(|&b| b == 0)?;
-                l2b.ctg[i].comm =
-                    Some(String::from_utf8_lossy(&l2b.cat_comm[p_comm..comm_end]).into_owned());
-                p_comm = comm_end + 1;
-            } else {
-                p_comm += 1;
-            }
-        }
-        if p_name != name_len || p_comm != comm_len {
-            return None;
-        }
+        read_l2b_names(&mut l2b)?;
+        #[cfg(feature = "validateinput")]
+        validate_l2b(&l2b)?;
         Some(l2b)
     }
     #[cfg(not(all(unix, not(target_arch = "wasm32"), target_endian = "little")))]
@@ -980,17 +1031,14 @@ pub fn l2b_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<l2b_t> {
     }
 }
 
-/// Original C global function `l2b_save_pac` from `minibwa/l2bit.c:286`.
-pub fn l2b_save_pac<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) -> i32 {
+/// Save a BWA PAC reference and return any open, write or flush error.
+pub fn try_l2b_save_pac<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) -> io::Result<()> {
     let fn_ = c_path(fn_);
     let path = fn_.to_string_lossy();
     let mut fp: Box<dyn Write> = if path == "-" {
         Box::new(io::stdout())
     } else {
-        match File::create(&fn_) {
-            Ok(fp) => Box::new(fp),
-            Err(_) => return -1,
-        }
+        Box::new(File::create(&fn_)?)
     };
     let n_pac = ((if both_strand != 0 {
         l2b.tot_len * 2
@@ -1011,12 +1059,21 @@ pub fn l2b_save_pac<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) -> i3
         }
     }
     let n_write = (x >> 2) + if (x & 3) == 0 { 0 } else { 1 };
-    let _ = fp.write_all(&pac[..n_write as usize]);
+    fp.write_all(&pac[..n_write as usize])?;
     if x % 4 == 0 {
-        let _ = fp.write_all(&[0]);
+        fp.write_all(&[0])?;
     }
-    let _ = fp.write_all(&[(x % 4) as u8]);
-    0
+    fp.write_all(&[(x % 4) as u8])?;
+    fp.flush()
+}
+
+/// Original C global function `l2b_save_pac` from `minibwa/l2bit.c:286`.
+pub fn l2b_save_pac<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) -> i32 {
+    if try_l2b_save_pac(fn_, l2b, both_strand).is_ok() {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Original C static function `l2b_c2t` from `minibwa/l2bit.c:321`.
@@ -1037,17 +1094,18 @@ pub fn l2b_g2a(b: u8) -> u8 {
     }
 }
 
-/// Original C global function `l2b_save_pac_meth` from `minibwa/l2bit.c:324`.
-pub fn l2b_save_pac_meth<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) -> i32 {
+/// Save a converted BWA PAC reference and return any open, write or flush error.
+pub fn try_l2b_save_pac_meth<P: AsRef<Path>>(
+    fn_: P,
+    l2b: &l2b_t,
+    both_strand: i32,
+) -> io::Result<()> {
     let fn_ = c_path(fn_);
     let path = fn_.to_string_lossy();
     let mut fp: Box<dyn Write> = if path == "-" {
         Box::new(io::stdout())
     } else {
-        match File::create(&fn_) {
-            Ok(fp) => Box::new(fp),
-            Err(_) => return -1,
-        }
+        Box::new(File::create(&fn_)?)
     };
     let mut len = l2b.tot_len * 2;
     if both_strand != 0 {
@@ -1079,17 +1137,34 @@ pub fn l2b_save_pac_meth<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) 
         }
     }
     let n_write = (x >> 2) + if (x & 3) == 0 { 0 } else { 1 };
-    let _ = fp.write_all(&pac[..n_write as usize]);
+    fp.write_all(&pac[..n_write as usize])?;
     if x % 4 == 0 {
-        let _ = fp.write_all(&[0]);
+        fp.write_all(&[0])?;
     }
-    let _ = fp.write_all(&[(x % 4) as u8]);
-    0
+    fp.write_all(&[(x % 4) as u8])?;
+    fp.flush()
+}
+
+/// Original C global function `l2b_save_pac_meth` from `minibwa/l2bit.c:324`.
+pub fn l2b_save_pac_meth<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) -> i32 {
+    if try_l2b_save_pac_meth(fn_, l2b, both_strand).is_ok() {
+        0
+    } else {
+        -1
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn reference_fastq_rejects_missing_separator() {
+        let mut reader = &b"@ctg\nACGT\n>next\nACGT\n"[..];
+        let result = read_kseq_record(&mut reader, &mut None);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
 
     #[test]
     fn load_real_chrM_l2b_and_get_reference_prefix() {
@@ -1170,25 +1245,54 @@ mod tests {
     }
 
     #[test]
-    fn load_magic_only_l2b_zero_header_like_original() {
+    fn load_rejects_magic_only_l2b() {
         let path = std::env::temp_dir().join(format!(
             "minibwa-rs-magic-only-l2b-{}.l2b",
             std::process::id()
         ));
-        std::fs::write(&path, L2B_MAGIC).expect("write short l2b");
-        let loaded = l2b_load(&path).expect("valid-magic short l2b");
+        std::fs::write(&path, L2B_MAGIC).unwrap();
+        assert!(l2b_load(&path).is_none());
+        assert!(l2b_load_mmap(&path, 0).is_none());
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.n_ctg, 0);
-        assert_eq!(loaded.tot_len, 0);
-        assert_eq!(loaded.n_ambi, 0);
-        assert_eq!(loaded.n_mask, 0);
-        assert_eq!(loaded.n_pac, 0);
-        assert!(loaded.ctg.is_empty());
-        assert!(loaded.ambi.is_empty());
-        assert!(loaded.mask.is_empty());
-        assert!(loaded.pac.is_empty());
-        assert!(loaded.cat_name.is_empty());
-        assert!(loaded.cat_comm.is_empty());
+    }
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn validateinput_rejects_out_of_range_ambiguity() {
+        let path = std::env::temp_dir().join(format!(
+            "minibwa-rs-bad-l2b-interval-{}.l2b",
+            std::process::id()
+        ));
+        let mut l2b = l2b_t::default();
+        l2b_add_seq(&mut l2b, 4, &[0, 1, 2, 3], "ctg", None, &mut 11);
+        l2b.ambi.push(l2b_intv_t { st: 3, en: 5 });
+        l2b.n_ambi = 1;
+        assert_eq!(l2b_save(&path, &l2b), 0);
+        assert!(l2b_load(&path).is_none());
+        assert!(l2b_load_mmap(&path, 0).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn validateinput_rejects_truncated_reference_fastq_quality() {
+        let path = std::env::temp_dir().join(format!(
+            "minibwa-rs-bad-reference-quality-{}.fq",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"@ctg\nACTG\n+\n!!!\n").unwrap();
+        let err = try_l2b_import(&path, 11).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn getseq_rejects_an_undersized_buffer() {
+        let mut l2b = l2b_t::default();
+        l2b_add_seq(&mut l2b, 4, &[0, 1, 2, 3], "ctg", None, &mut 11);
+        let mut out = [u8::MAX; 3];
+        assert_eq!(l2b_getseq(&l2b, 0, 0, 4, &mut out), -1);
+        assert_eq!(out, [u8::MAX; 3]);
     }
 
     #[test]
@@ -1269,7 +1373,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn saves_ignore_post_open_write_errors_like_original() {
+    fn saves_report_post_open_write_errors() {
         if !std::path::Path::new("/dev/full").exists() {
             return;
         }
@@ -1280,9 +1384,12 @@ mod tests {
         l2b_add_seq(&mut l2b, seq.len() as u64, &seq, "s", Some("c"), &mut rng);
         l2b_collate_str(&mut l2b);
 
-        assert_eq!(l2b_save("/dev/full", &l2b), 0);
-        assert_eq!(l2b_save_pac("/dev/full", &l2b, 1), 0);
-        assert_eq!(l2b_save_pac_meth("/dev/full", &l2b, 1), 0);
+        assert!(try_l2b_save("/dev/full", &l2b).is_err());
+        assert_eq!(l2b_save("/dev/full", &l2b), -1);
+        assert!(try_l2b_save_pac("/dev/full", &l2b, 1).is_err());
+        assert_eq!(l2b_save_pac("/dev/full", &l2b, 1), -1);
+        assert!(try_l2b_save_pac_meth("/dev/full", &l2b, 1).is_err());
+        assert_eq!(l2b_save_pac_meth("/dev/full", &l2b, 1), -1);
     }
 
     #[test]
@@ -1323,6 +1430,38 @@ mod tests {
         assert_eq!(seq[3], 2);
         assert_eq!(seq[4], 3);
         assert_eq!(seq[2], 4);
+    }
+
+    #[test]
+    fn contig_ends_preserve_ambiguous_and_masked_runs_on_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "minibwa-rs-l2b-trailing-runs-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let input = dir.join("in.fa");
+        let saved = dir.join("saved.l2b");
+        std::fs::write(&input, b">first\nACGnn\n>second\nN\n>third\nACgt\n").expect("write FASTA");
+
+        let imported = try_l2b_import(&input, 11).expect("import reference");
+        try_l2b_save(&saved, &imported).expect("save reference");
+        let loaded = l2b_load(&saved).expect("read reference");
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+
+        assert_eq!(
+            loaded.ambi,
+            [l2b_intv_t { st: 3, en: 5 }, l2b_intv_t { st: 5, en: 6 }]
+        );
+        assert_eq!(
+            loaded.mask,
+            [l2b_intv_t { st: 3, en: 5 }, l2b_intv_t { st: 8, en: 10 }]
+        );
+        let mut first = [0; 5];
+        assert_eq!(l2b_getseq(&loaded, 0, 0, 5, &mut first), 5);
+        assert_eq!(first, [0, 1, 2, 4, 4]);
+        let mut second = [0; 1];
+        assert_eq!(l2b_getseq(&loaded, 1, 0, 1, &mut second), 1);
+        assert_eq!(second, [4]);
     }
 
     #[test]

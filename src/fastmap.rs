@@ -1,16 +1,17 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
+use crate::bseq::{append_kseq_line, is_kseq_space};
 use crate::bwt::{
     mb_bwt_sa_batch, mb_bwt_smem, mb_bwt_smem_batch_ref_with_queue, mb_sai_t, mb_sai_v,
     mb_sai_v_clear, mb_smem_entry_ref, tiny_queue_t,
 };
+use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
 use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
 use crate::kommon::{kom_atoi, kstring_t, KOM_NT4_TABLE};
 use crate::l2bit::l2b_intv2cid;
 use crate::map_algo::{mb_idx_load, mb_idx_t};
-use flate2::bufread::MultiGzDecoder;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct batch_seq1_t {
@@ -34,20 +35,18 @@ pub(crate) struct RawKseqReader {
 
 impl RawKseqReader {
     pub(crate) fn open(path: &str) -> Option<Self> {
+        Self::try_open(path).ok()
+    }
+
+    fn try_open(path: &str) -> io::Result<Self> {
         let path = cstr_path(path);
         let raw: Box<dyn Read + Send> = if path == "-" {
             Box::new(io::stdin())
         } else {
-            Box::new(File::open(path).ok()?)
+            Box::new(File::open(path)?)
         };
-        let mut buffered = BufReader::new(raw);
-        let is_gzip = buffered.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]);
-        let reader: Box<dyn BufRead + Send> = if is_gzip {
-            Box::new(BufReader::new(MultiGzDecoder::new(buffered)))
-        } else {
-            Box::new(buffered)
-        };
-        Some(Self {
+        let reader = open_maybe_gzip(raw, DEFAULT_INPUT_BUFFER)?;
+        Ok(Self {
             reader,
             pending_header: None,
             eof: false,
@@ -55,8 +54,12 @@ impl RawKseqReader {
     }
 
     pub(crate) fn read(&mut self) -> Option<RawKseqRecord> {
+        self.try_read().ok().flatten()
+    }
+
+    fn try_read(&mut self) -> io::Result<Option<RawKseqRecord>> {
         if self.eof {
-            return None;
+            return Ok(None);
         }
         let header = if let Some(header) = self.pending_header.take() {
             header
@@ -64,54 +67,84 @@ impl RawKseqReader {
             let mut line = Vec::new();
             loop {
                 line.clear();
-                let n = self.reader.read_until(b'\n', &mut line).ok()?;
+                let n = self.reader.read_until(b'\n', &mut line)?;
                 if n == 0 {
                     self.eof = true;
-                    return None;
+                    return Ok(None);
                 }
                 if let Some(pos) = line.iter().position(|&c| c == b'>' || c == b'@') {
-                    break strip_line_ending(&line[pos + 1..]).to_vec();
+                    break line[pos + 1..].to_vec();
                 }
             }
         };
+        if header.is_empty() {
+            self.eof = true;
+            return Ok(None);
+        }
         let name_end = header
             .iter()
-            .position(|&c| c.is_ascii_whitespace())
+            .position(|&c| is_kseq_space(c))
             .unwrap_or(header.len());
         let name = header[..name_end].to_vec();
         let mut seq = Vec::new();
         let mut line = Vec::new();
         loop {
             line.clear();
-            let n = self.reader.read_until(b'\n', &mut line).ok()?;
+            let n = self.reader.read_until(b'\n', &mut line)?;
             if n == 0 {
                 self.eof = true;
                 break;
             }
+            if line[0] == b'\n' {
+                continue;
+            }
             if line.first().is_some_and(|&c| c == b'>' || c == b'@') {
-                self.pending_header = Some(strip_line_ending(&line[1..]).to_vec());
+                self.pending_header = Some(line[1..].to_vec());
                 break;
             }
             if line.first() == Some(&b'+') {
+                if !line.ends_with(b"\n") {
+                    self.eof = true;
+                    return Ok(None);
+                }
                 let mut qual_len = 0usize;
-                while qual_len < seq.len() {
+                let mut trailing_cr = 0usize;
+                loop {
                     line.clear();
-                    let n = self.reader.read_until(b'\n', &mut line).ok()?;
-                    if n == 0 {
+                    if self.reader.read_until(b'\n', &mut line)? == 0 {
                         self.eof = true;
-                        return None;
+                        break;
                     }
-                    qual_len += strip_line_ending(&line).len();
+                    let bytes = line.strip_suffix(b"\n").unwrap_or(&line);
+                    qual_len += bytes.len();
+                    // Track the trailing CR run without saving the quality bytes.
+                    let line_cr = bytes
+                        .iter()
+                        .rev()
+                        .take_while(|&&byte| byte == b'\r')
+                        .count();
+                    trailing_cr = if line_cr == bytes.len() {
+                        trailing_cr + line_cr
+                    } else {
+                        line_cr
+                    };
+                    if qual_len > 1 && trailing_cr > 0 {
+                        qual_len -= 1;
+                        trailing_cr -= 1;
+                    }
+                    if qual_len >= seq.len() {
+                        break;
+                    }
                 }
                 if qual_len != seq.len() {
                     self.eof = true;
-                    return None;
+                    return Ok(None);
                 }
                 break;
             }
-            seq.extend_from_slice(strip_line_ending(&line));
+            append_kseq_line(&mut seq, &line);
         }
-        Some(RawKseqRecord { name, seq })
+        Ok(Some(RawKseqRecord { name, seq }))
     }
 }
 
@@ -121,27 +154,8 @@ fn cstr_path(path: &str) -> &str {
     &path[..end]
 }
 
-fn strip_line_ending(mut bytes: &[u8]) -> &[u8] {
-    if bytes.last() == Some(&b'\n') {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    if bytes.len() > 1 && bytes.last() == Some(&b'\r') {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    bytes
-}
-
 fn encode_nt4(seq: &[u8]) -> Vec<u8> {
     seq.iter().map(|&c| KOM_NT4_TABLE[c as usize]).collect()
-}
-
-fn raise_sigsegv() -> ! {
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGSEGV, libc::SIG_DFL);
-        libc::raise(libc::SIGSEGV);
-    }
-    std::process::abort();
 }
 
 fn ks_put_c_bytes(out: &mut kstring_t, bytes: &[u8]) {
@@ -191,19 +205,19 @@ fn emit_kstring(
     out: &kstring_t,
     emitted: &mut String,
     output_writer: &mut Option<&mut dyn Write>,
-) -> bool {
+) -> io::Result<()> {
     if let Some(writer) = output_writer.as_deref_mut() {
-        writer.write_all(&out.s[..out.l]).is_ok()
+        writer.write_all(&out.s[..out.l])?;
     } else {
         emitted.push_str(&String::from_utf8_lossy(&out.s[..out.l]));
-        true
     }
+    Ok(())
 }
 
 /// Original C static function `batch_smem` from `minibwa/fastmap.c:17`.
 pub fn batch_smem(idx: &mb_idx_t, n: i32, t: &mut [batch_seq1_t], min_len: i32, min_occ: i32) {
     let mut tq = tiny_queue_t::default();
-    batch_smem_with_queue(idx, n, t, min_len, min_occ, &mut tq);
+    let _ = batch_smem_with_queue(idx, n, t, min_len, min_occ, &mut tq);
 }
 
 fn batch_smem_with_queue(
@@ -213,7 +227,13 @@ fn batch_smem_with_queue(
     min_len: i32,
     min_occ: i32,
     tq: &mut tiny_queue_t,
-) {
+) -> io::Result<()> {
+    if n < 0 || n as usize > t.len() || !(1..=i32::MAX / 2).contains(&min_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid SMEM batch size or seed length",
+        ));
+    }
     let mut v = Vec::with_capacity(n as usize);
     for ti in t.iter_mut().take(n as usize) {
         mb_sai_v_clear(&mut ti.v);
@@ -222,6 +242,12 @@ fn batch_smem_with_queue(
     let mut s = Vec::with_capacity(n as usize);
     let v_ptr = v.as_mut_ptr();
     for (i, ti) in t.iter().take(n as usize).enumerate() {
+        if ti.l_seq < 0 || ti.l_seq as usize > ti.seq.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid SMEM query length",
+            ));
+        }
         s.push(mb_smem_entry_ref {
             min_len,
             min_occ,
@@ -236,10 +262,13 @@ fn batch_smem_with_queue(
             p: mb_sai_t::default(),
         });
     }
-    mb_bwt_smem_batch_ref_with_queue((), &idx.bwt, n, &mut s, &mut v, tq);
+    // SAFETY: the query lengths are checked above. Each output entry
+    // points to a separate element in v, which stays allocated here.
+    unsafe { mb_bwt_smem_batch_ref_with_queue((), &idx.bwt, n, &mut s, tq) };
     for (ti, vi) in t.iter_mut().zip(v.into_iter()).take(n as usize) {
         ti.v = vi;
     }
+    Ok(())
 }
 
 /// Original C static function `write_intv` from `minibwa/fastmap.c:35`.
@@ -309,7 +338,9 @@ pub fn process_batch(
         &mut emitted,
         &mut tq,
         &mut output_writer,
-    ) {
+    )
+    .is_ok()
+    {
         emitted
     } else {
         String::new()
@@ -328,8 +359,8 @@ fn process_batch_append(
     emitted: &mut String,
     tq: &mut tiny_queue_t,
     output_writer: &mut Option<&mut dyn Write>,
-) -> bool {
-    batch_smem_with_queue(idx, n, t, min_len, min_occ, tq);
+) -> io::Result<()> {
+    batch_smem_with_queue(idx, n, t, min_len, min_occ, tq)?;
     for ti in t.iter_mut().take(n as usize) {
         out.l = 0;
         ks_put_bytes(out, b"SQ\t");
@@ -341,11 +372,9 @@ fn process_batch_append(
             write_intv(idx, p, max_size_out, sa, out);
         }
         ks_put_bytes(out, b"//\n");
-        if !emit_kstring(out, emitted, output_writer) {
-            return false;
-        }
+        emit_kstring(out, emitted, output_writer)?;
     }
-    true
+    Ok(())
 }
 
 /// Original C static function `usage_fastmap` from `minibwa/fastmap.c:63`.
@@ -404,15 +433,38 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
     if argc - o.ind < 2 {
         return usage_fastmap(false, min_len, min_occ, max_size_out, max_seq);
     }
-    let Some(idx) = mb_idx_load(&args[o.ind as usize], 0) else {
-        raise_sigsegv();
+    if !(1..=i32::MAX / 2).contains(&min_len) {
+        return (1, "[ERROR] invalid minimum seed length\n".to_string());
+    }
+    if max_size_out < 0 {
+        return (
+            1,
+            "[ERROR] maximum coordinate interval size must be nonnegative\n".to_string(),
+        );
+    }
+    let prefix = cstr_path(&args[o.ind as usize]);
+    let Some(idx) = mb_idx_load(prefix, 0) else {
+        return (1, format!("[ERROR] failed to load index '{prefix}'\n"));
     };
-    let Some(mut fp) = RawKseqReader::open(&args[o.ind as usize + 1]) else {
-        return (0, String::new());
+    if max_size_out > 0 && idx.bwt.sa.is_empty() {
+        return (
+            1,
+            format!("[ERROR] index '{prefix}' has no sampled suffix array\n"),
+        );
+    }
+    let reads_path = cstr_path(&args[o.ind as usize + 1]);
+    let mut fp = match RawKseqReader::try_open(reads_path) {
+        Ok(fp) => fp,
+        Err(error) => {
+            return (
+                1,
+                format!("[ERROR] failed to open read file '{reads_path}': {error}\n"),
+            );
+        }
     };
     let mut emitted = String::new();
     let mut out = kstring_t::default();
-    let mut sa = vec![0u64; max_size_out.max(0) as usize];
+    let mut sa = vec![0u64; max_size_out as usize];
     let mut tq = tiny_queue_t::default();
     let mut n_seq = 0;
     let mut batch = if max_seq > 1 {
@@ -420,10 +472,20 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
     } else {
         Vec::new()
     };
-    while let Some(r) = fp.read() {
+    loop {
+        let r = match fp.try_read() {
+            Ok(Some(record)) => record,
+            Ok(None) => break,
+            Err(error) => {
+                return (
+                    1,
+                    format!("[ERROR] failed to read '{reads_path}': {error}\n"),
+                );
+            }
+        };
         if max_seq > 1 {
             if n_seq == max_seq {
-                if !process_batch_append(
+                if let Err(error) = process_batch_append(
                     &idx,
                     n_seq,
                     &mut batch,
@@ -436,7 +498,10 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
                     &mut tq,
                     &mut output_writer,
                 ) {
-                    return (-1, String::new());
+                    return (
+                        1,
+                        format!("[ERROR] failed to write fastmap output: {error}\n"),
+                    );
                 }
                 n_seq = 0;
             }
@@ -475,13 +540,16 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
                 write_intv(&idx, p, max_size_out, &mut sa, &mut out);
             }
             ks_put_bytes(&mut out, b"//\n");
-            if !emit_kstring(&out, &mut emitted, &mut output_writer) {
-                return (-1, String::new());
+            if let Err(error) = emit_kstring(&out, &mut emitted, &mut output_writer) {
+                return (
+                    1,
+                    format!("[ERROR] failed to write fastmap output: {error}\n"),
+                );
             }
         }
     }
     if max_seq > 1 && n_seq > 0 {
-        if !process_batch_append(
+        if let Err(error) = process_batch_append(
             &idx,
             n_seq,
             &mut batch,
@@ -494,12 +562,18 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
             &mut tq,
             &mut output_writer,
         ) {
-            return (-1, String::new());
+            return (
+                1,
+                format!("[ERROR] failed to write fastmap output: {error}\n"),
+            );
         }
     }
     if let Some(writer) = output_writer {
-        if writer.flush().is_err() {
-            return (-1, String::new());
+        if let Err(error) = writer.flush() {
+            return (
+                1,
+                format!("[ERROR] failed to write fastmap output: {error}\n"),
+            );
         }
     }
     (0, emitted)
@@ -510,6 +584,38 @@ mod tests {
     use super::*;
     use crate::bwt::mb_bwt_init;
     use crate::l2bit::{l2b_ctg_t, l2b_t};
+
+    #[test]
+    fn raw_fastmap_reader_uses_kseq_crlf_handling_for_wrapped_records() {
+        let mut reader = RawKseqReader {
+            reader: Box::new(&b"@r\r\nAC\r\n\r\nGT\r\n+\r\n!!\r\n\r\n##\r\n"[..]),
+            pending_header: None,
+            eof: false,
+        };
+        assert_eq!(reader.try_read().unwrap().unwrap().seq, b"ACGT");
+        assert!(reader.try_read().unwrap().is_none());
+    }
+
+    #[test]
+    fn raw_fastmap_reader_checks_first_quality_line_for_empty_reads() {
+        let input = &b"@empty\n\n+\n@next\nACGT\n+\n!!!!\n"[..];
+        let mut reader = RawKseqReader {
+            reader: Box::new(input),
+            pending_header: None,
+            eof: false,
+        };
+        assert!(reader.try_read().unwrap().is_none());
+    }
+
+    #[test]
+    fn fastmap_rejects_zero_seed_length_in_both_modes() {
+        for batch_size in ["1", "2"] {
+            let args = ["fastmap", "-l", "0", "-b", batch_size, "index", "reads"].map(String::from);
+            let (status, error) = main_fastmap(&args);
+            assert_eq!(status, 1);
+            assert!(error.contains("invalid minimum seed length"), "{error}");
+        }
+    }
 
     #[test]
     fn write_intv_emits_interval_summary_and_size_cutoff() {

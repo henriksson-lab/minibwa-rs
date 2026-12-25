@@ -73,8 +73,10 @@ pub mod bwtgen;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod cs;
+mod diag;
 pub mod fastmap;
 pub mod format;
+mod gzip;
 pub mod index;
 pub mod kalloc;
 pub mod ketopt;
