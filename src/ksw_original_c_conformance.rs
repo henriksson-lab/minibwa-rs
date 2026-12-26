@@ -30,53 +30,120 @@ struct Observed {
     cigar: Vec<u32>,
 }
 
-#[test]
-#[ignore = "strict original-C ksw verifier; requires gcc, original C sources, and x86 SSE4.1"]
-fn ksw_original_c_conformance_harness() {
-    if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-        eprintln!("skipping original ksw SSE harness on non-x86 target");
-        return;
-    }
-
+/// Compiles an original-C harness against the upstream sources in
+/// `minibwa/` and returns its standard output, or `None` (with a message)
+/// when the sources or a C compiler are missing, or the target has neither
+/// SSE nor NEON. On x86 `x86_flags` select the SSE level; on aarch64 the
+/// upstream `s2n-lite.h` NEON path is used. The Rust side is compared through
+/// whichever kernel path this build compiles.
+///
+/// With `patch_a4`, `ksw2_extd2_sse.c` is compiled from a copy that
+/// recomputes `qe` after the gap-pair swap (UPSTREAM_BUGS A4), matching the
+/// Rust kernel.
+pub(crate) fn run_original_c_harness(
+    name: &str,
+    sources: &[&str],
+    x86_flags: &[&str],
+    patch_a4: bool,
+) -> Option<String> {
+    let arch_flags: &[&str] = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        x86_flags
+    } else if cfg!(target_arch = "aarch64") {
+        &[]
+    } else {
+        eprintln!("skipping original-C {name} harness: no SSE or NEON on this target");
+        return None;
+    };
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exe = std::env::temp_dir().join(format!(
-        "minibwa_ksw_conformance_{}_{}",
+    let upstream = manifest.join("minibwa");
+    for src in sources.iter().chain(&["minibwa/ksw2.h"]) {
+        if !manifest.join(src).is_file() {
+            eprintln!(
+                "skipping original-C {name} harness: {} not found (link the upstream minibwa tree at ./minibwa)",
+                manifest.join(src).display()
+            );
+            return None;
+        }
+    }
+    let work = std::env::temp_dir().join(format!(
+        "minibwa_{name}_conformance_{}_{}",
         std::process::id(),
         option_env!("CARGO_PKG_VERSION").unwrap_or("dev")
     ));
-    let output = Command::new("gcc")
+    std::fs::create_dir_all(&work).expect("create harness work directory");
+    let mut args: Vec<std::ffi::OsString> = ["-std=c99", "-O2"]
+        .iter()
+        .chain(arch_flags)
+        .map(Into::into)
+        .collect();
+    args.push("-I".into());
+    args.push(upstream.clone().into());
+    for src in sources {
+        if patch_a4 && src.ends_with("ksw2_extd2_sse.c") {
+            let orig = std::fs::read_to_string(manifest.join(src)).expect("read ksw2_extd2_sse.c");
+            let swap = "e2 = t; // make sure q+e no larger than q2+e2";
+            assert_eq!(
+                orig.matches(swap).count(),
+                1,
+                "cannot locate the gap-pair swap in {src} to apply the A4 fix"
+            );
+            let patched = work.join("ksw2_extd2_sse_a4.c");
+            std::fs::write(&patched, orig.replace(swap, "e2 = t; qe = q + e;"))
+                .expect("write patched ksw2_extd2_sse.c");
+            args.push(patched.into());
+        } else {
+            args.push(manifest.join(src).into());
+        }
+    }
+    let exe = work.join("harness");
+    args.push("-o".into());
+    args.push(exe.clone().into());
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let output = match Command::new(&cc)
         .current_dir(&manifest)
-        .args([
-            "-std=c99",
-            "-O2",
-            "-msse4.1",
-            "-I",
-            "minibwa",
-            "tools/ksw_conformance.c",
-            "minibwa/ksw2_extz2_sse.c",
-            "minibwa/ksw2_extd2_sse.c",
-            "-o",
-        ])
-        .arg(&exe)
+        .args(&args)
         .output()
-        .expect("failed to execute gcc for original ksw harness");
+    {
+        Ok(output) => output,
+        Err(err) => {
+            eprintln!("skipping original-C {name} harness: cannot run {cc:?}: {err}");
+            return None;
+        }
+    };
     assert!(
         output.status.success(),
-        "gcc failed for original ksw harness\nstdout:\n{}\nstderr:\n{}",
+        "C compiler failed for original {name} harness\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let output = Command::new(&exe)
         .output()
-        .expect("failed to run original ksw harness");
+        .unwrap_or_else(|err| panic!("failed to run original {name} harness: {err}"));
+    let _ = std::fs::remove_dir_all(&work);
     assert!(
         output.status.success(),
-        "original ksw harness failed\nstdout:\n{}\nstderr:\n{}",
+        "original {name} harness failed\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    Some(String::from_utf8(output.stdout).expect("harness output is not UTF-8"))
+}
 
-    let stdout = String::from_utf8(output.stdout).expect("harness output is not UTF-8");
+#[test]
+#[ignore = "strict original-C ksw verifier; requires a C compiler and the original C sources in ./minibwa"]
+fn ksw_original_c_conformance_harness() {
+    let Some(stdout) = run_original_c_harness(
+        "ksw",
+        &[
+            "tools/ksw_conformance.c",
+            "minibwa/ksw2_extz2_sse.c",
+            "minibwa/ksw2_extd2_sse.c",
+        ],
+        &["-msse4.1"],
+        true,
+    ) else {
+        return;
+    };
     let mut total = 0usize;
     let mut mismatches = Vec::new();
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
@@ -202,7 +269,7 @@ fn ksw_original_c_conformance_harness() {
         "original ksw harness produced no cases"
     );
     assert!(
-        total >= 1534,
+        total >= 1534 + 800,
         "original ksw harness produced only {total} cases"
     );
     assert!(

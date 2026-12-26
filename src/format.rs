@@ -97,10 +97,17 @@ fn append_extra_tag(s: &mut kstring_t, p: &crate::pe::mb_extra_ptr_t) {
     }
 }
 
+/// NM: upstream's `blen - mlen + n_ambi`, plus substitutions that score as
+/// 0 (`-B 0`), which upstream misses (UPSTREAM_BUGS A8).
+fn mb_edit_distance(p: &mb_hit_t) -> i32 {
+    let extra = p.p.as_ref().unwrap();
+    p.blen - p.mlen + extra.n_ambi() as i32 + extra.n_mis0 as i32
+}
+
 /// Original C static function `write_tags` from `minibwa/format.c:13`.
 pub fn write_tags(s: &mut kstring_t, p: &mb_hit_t) {
     let extra = p.p.as_ref().unwrap();
-    let nm = p.blen - p.mlen + extra.n_ambi() as i32;
+    let nm = mb_edit_distance(p);
     append_bytes(s, b"\tNM:i:");
     append_i32(s, nm);
     append_bytes(s, b"\tAS:i:");
@@ -726,13 +733,12 @@ pub fn mb_fmt_sam_with_rg(
                         if clip3 != 0 {
                             kom_sprintf_lite(s, "%dS", &[kom_sprintf_arg::d(clip3)]);
                         }
-                        let qextra = q.p.as_ref().unwrap();
                         kom_sprintf_lite(
                             s,
                             ",%d,%d;",
                             &[
                                 kom_sprintf_arg::d(q.mapq),
-                                kom_sprintf_arg::d(q.blen - q.mlen + qextra.n_ambi() as i32),
+                                kom_sprintf_arg::d(mb_edit_distance(q)),
                             ],
                         );
                     }
@@ -772,7 +778,7 @@ pub fn mb_fmt_sam_with_rg(
                                 kom_sprintf_lite(
                                     s,
                                     ",%d;",
-                                    &[kom_sprintf_arg::d(q.blen - q.mlen + qextra.n_ambi() as i32)],
+                                    &[kom_sprintf_arg::d(mb_edit_distance(q))],
                                 );
                             }
                         }

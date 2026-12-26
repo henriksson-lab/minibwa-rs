@@ -30,6 +30,10 @@ pub struct mb_extra_t {
     pub dp_max2: i32,
     pub n_ambi_cs: u32,
     pub n_cigar: i32,
+    /// Substitutions that score at least 0 but below a match (only with
+    /// `-B 0`). `mlen` counts them as matches like upstream; NM adds them
+    /// back (UPSTREAM_BUGS A8).
+    pub n_mis0: u32,
 }
 
 impl mb_extra_t {

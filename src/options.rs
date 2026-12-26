@@ -91,9 +91,20 @@ impl mb_opt_t {
         {
             "mismatch and gap opening penalties must be between 0 and 127"
         } else if self.flag & MB_F_NO_ALN == 0
-            && self.a + (self.q + self.e).max(self.q2 + self.e2) > i8::MAX as i32
+            && self.b.max(self.b_ts).max(self.b_ambi) > 2 * (self.q + self.e).min(self.q2 + self.e2)
         {
-            "match score plus either one-base gap penalty must fit in a signed byte"
+            // ksw_extz2/ksw_extd2 refuse to align (no CIGAR, score
+            // KSW_NEG_INF) when -min(mat) > 2*(q+e) of the cheaper gap pair.
+            "mismatch penalties must be at most twice the smaller one-base gap penalty"
+        } else if self.flag & MB_F_NO_ALN == 0 && self.a + 2 * (self.q + self.e) > i8::MAX as i32 {
+            // 8-bit ksw_extz2 (single-affine alignment and mate rescue, both
+            // with -O/-E first values) overflows beyond this.
+            "match score plus twice the first one-base gap penalty must be at most 127"
+        } else if self.flag & MB_F_NO_ALN == 0 && (self.q + self.e) + (self.q2 + self.e2) > 128 {
+            // 8-bit ksw_extd2 (dual-affine alignment) overflows beyond this.
+            // Its other limit, a + min(q+e, q2+e2) <= 126, follows from the
+            // check above.
+            "the two one-base gap penalties must sum to at most 128"
         } else {
             return Ok(());
         };
@@ -309,5 +320,93 @@ mod tests {
         let mut opt = mb_opt_t::default();
         mb_opt_adap(&base, i32::MAX / 5 + 1, &mut opt);
         assert_eq!(opt.bw_long, base.bw_long);
+    }
+
+    fn scoring(a: i32, b: i32, q: (i32, i32), e: (i32, i32)) -> mb_opt_t {
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        opt.a = a;
+        opt.b = b;
+        (opt.q, opt.q2) = q;
+        (opt.e, opt.e2) = e;
+        opt
+    }
+
+    fn rejected(opt: &mb_opt_t, needle: &str) -> bool {
+        match opt.validate_mapping_options() {
+            Ok(()) => false,
+            Err(err) => err.to_string().contains(needle),
+        }
+    }
+
+    #[test]
+    fn mismatch_penalty_above_twice_the_cheaper_gap_is_rejected() {
+        // UPSTREAM_BUGS D1: the ksw kernels return without a CIGAR here.
+        assert!(scoring(2, 6, (2, 23), (1, 1))
+            .validate_mapping_options()
+            .is_ok());
+        assert!(rejected(
+            &scoring(2, 7, (2, 23), (1, 1)),
+            "twice the smaller"
+        ));
+        assert!(rejected(
+            &scoring(2, 11, (4, 24), (1, 1)),
+            "twice the smaller"
+        ));
+        assert!(rejected(
+            &scoring(2, 29, (12, 23), (2, 1)),
+            "twice the smaller"
+        ));
+        let mut opt = scoring(2, 4, (2, 23), (1, 1));
+        opt.b_ambi = 7;
+        assert!(rejected(&opt, "twice the smaller"));
+        opt.b_ambi = 1;
+        opt.b_ts = 7;
+        assert!(rejected(&opt, "twice the smaller"));
+        // Without alignment the kernels never run.
+        opt.flag |= MB_F_NO_ALN;
+        assert!(opt.validate_mapping_options().is_ok());
+    }
+
+    #[test]
+    fn gap_penalties_that_overflow_the_8bit_kernels_are_rejected() {
+        // UPSTREAM_BUGS D2. Bounds measured against an exact DP:
+        // extz2 is exact iff a + 2(q+e) <= 127; extd2 iff
+        // (q+e)+(q2+e2) <= 128 and a + min(q+e, q2+e2) <= 126.
+        assert!(scoring(1, 8, (61, 61), (2, 2))
+            .validate_mapping_options()
+            .is_ok());
+        assert!(rejected(&scoring(2, 8, (61, 61), (2, 2)), "at most 127"));
+        assert!(rejected(&scoring(2, 8, (60, 23), (5, 1)), "at most 127"));
+        assert!(scoring(2, 8, (4, 121), (2, 1))
+            .validate_mapping_options()
+            .is_ok());
+        assert!(rejected(
+            &scoring(2, 8, (4, 122), (2, 1)),
+            "sum to at most 128"
+        ));
+        assert!(rejected(
+            &scoring(2, 8, (12, 120), (2, 1)),
+            "sum to at most 128"
+        ));
+        // Reversed pair: rescue runs extz2 with the first pair.
+        assert!(scoring(66, 8, (58, 67), (2, 1))
+            .validate_mapping_options()
+            .is_err());
+        assert!(scoring(2, 8, (40, 21), (2, 1))
+            .validate_mapping_options()
+            .is_ok());
+        assert!(scoring(107, 8, (4, 21), (6, 1))
+            .validate_mapping_options()
+            .is_ok());
+        assert!(rejected(&scoring(108, 8, (4, 21), (6, 1)), "at most 127"));
+    }
+
+    #[test]
+    fn zero_gap_extension_and_match_score_stay_rejected() {
+        // Upstream divides by opt->e, opt->e2 and opt->a (align.c, pe.c).
+        assert!(rejected(&scoring(2, 8, (12, 23), (0, 1)), "gap extension"));
+        assert!(rejected(&scoring(2, 8, (12, 23), (2, 0)), "gap extension"));
+        assert!(rejected(&scoring(0, 8, (12, 23), (2, 1)), "match score"));
     }
 }

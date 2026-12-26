@@ -1,5 +1,3 @@
-use std::process::Command;
-
 use crate::ksw2_ll_sse::{ksw_ll_i16_core, ksw_ll_qinit, ksw_ll_u8_core, ksw_llrst_t};
 
 const MAT: [i8; 25] = [
@@ -13,51 +11,16 @@ const PEAK_MAT: [i8; 25] = [
 ];
 
 #[test]
-#[ignore = "strict original-C ksw ll verifier; requires gcc, original C sources, and x86 SSE2"]
+#[ignore = "strict original-C ksw ll verifier; requires a C compiler and the original C sources in ./minibwa"]
 fn ksw_ll_original_c_conformance_harness() {
-    if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-        eprintln!("skipping original ksw ll SSE harness on non-x86 target");
+    let Some(stdout) = crate::ksw_original_c_conformance::run_original_c_harness(
+        "ksw_ll",
+        &["tools/ksw_ll_conformance.c", "minibwa/ksw2_ll_sse.c"],
+        &["-msse2"],
+        false,
+    ) else {
         return;
-    }
-
-    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exe = std::env::temp_dir().join(format!(
-        "minibwa_ksw_ll_conformance_{}_{}",
-        std::process::id(),
-        option_env!("CARGO_PKG_VERSION").unwrap_or("dev")
-    ));
-    let output = Command::new("gcc")
-        .current_dir(&manifest)
-        .args([
-            "-std=c99",
-            "-O2",
-            "-msse2",
-            "-I",
-            "minibwa",
-            "tools/ksw_ll_conformance.c",
-            "minibwa/ksw2_ll_sse.c",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .expect("failed to execute gcc for original ksw ll harness");
-    assert!(
-        output.status.success(),
-        "gcc failed for original ksw ll harness\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = Command::new(&exe)
-        .output()
-        .expect("failed to run original ksw ll harness");
-    assert!(
-        output.status.success(),
-        "original ksw ll harness failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).expect("harness output is not UTF-8");
+    };
     let mut total = 0usize;
     let mut mismatches = Vec::new();
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {

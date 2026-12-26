@@ -444,8 +444,10 @@ pub fn ksw_extz2_sse(
             off_end[r].write(en);
             written_rows = r + 1;
         }
-        let mut x1_lane = x1;
-        let mut v1_lane = v1;
+        // C declares x1/v1 as int8_t, so `_mm_cvtsi32_si128(x1)` sign-extends
+        // on the first block; later blocks use a zero-extended byte (`tmp`).
+        let mut x1_lane = x1 as i8 as i32;
+        let mut v1_lane = v1 as i8 as i32;
         for block in st_block..=en_block {
             let base = block as usize * 16;
             #[cfg(target_arch = "x86_64")]
@@ -459,11 +461,11 @@ pub fn ksw_extz2_sse(
                 let s_block = loadu128_u8(&s, base);
                 let xt1 = std::arch::x86_64::_mm_or_si128(
                     std::arch::x86_64::_mm_slli_si128::<1>(old_x),
-                    std::arch::x86_64::_mm_cvtsi32_si128(x1_lane as i32),
+                    std::arch::x86_64::_mm_cvtsi32_si128(x1_lane),
                 );
                 let vt1 = std::arch::x86_64::_mm_or_si128(
                     std::arch::x86_64::_mm_slli_si128::<1>(old_v),
-                    std::arch::x86_64::_mm_cvtsi32_si128(v1_lane as i32),
+                    std::arch::x86_64::_mm_cvtsi32_si128(v1_lane),
                 );
                 let ut = old_u;
                 let mut z = std::arch::x86_64::_mm_add_epi8(s_block, qe2_v_n);
@@ -534,8 +536,8 @@ pub fn ksw_extz2_sse(
                         d,
                     );
                 }
-                x1_lane = old_x_tail;
-                v1_lane = old_v_tail;
+                x1_lane = i32::from(old_x_tail);
+                v1_lane = i32::from(old_v_tail);
                 continue;
             }
             #[cfg(not(target_arch = "x86_64"))]
@@ -549,11 +551,11 @@ pub fn ksw_extz2_sse(
                 let s_block = unsafe { load16_at(&s, base) };
                 let xt1 = s2n_lite::_mm_or_si128(
                     s2n_lite::_mm_slli_si128::<1>(old_x),
-                    s2n_lite::_mm_cvtsi32_si128(x1_lane as i32),
+                    s2n_lite::_mm_cvtsi32_si128(x1_lane),
                 );
                 let vt1 = s2n_lite::_mm_or_si128(
                     s2n_lite::_mm_slli_si128::<1>(old_v),
-                    s2n_lite::_mm_cvtsi32_si128(v1_lane as i32),
+                    s2n_lite::_mm_cvtsi32_si128(v1_lane),
                 );
                 let ut = old_u;
                 let mut z = s2n_lite::_mm_add_epi8(s_block, qe2_v);
@@ -604,8 +606,8 @@ pub fn ksw_extz2_sse(
                         dst.write(byte);
                     }
                 }
-                x1_lane = old_x_tail;
-                v1_lane = old_v_tail;
+                x1_lane = i32::from(old_x_tail);
+                v1_lane = i32::from(old_v_tail);
                 continue;
             }
         }
