@@ -2,11 +2,12 @@ use crate::diag::{Diag, LEVEL_MESSAGE};
 use std::ffi::OsStr;
 use std::io::{self, BufWriter, Write};
 
-fn write_to<W: Write>(writer: &mut W, text: &str) -> io::Result<()> {
+fn write_to<W: Write>(writer: &mut W, text: impl AsRef<[u8]>) -> io::Result<()> {
+    let text = text.as_ref();
     if text.is_empty() {
         Ok(())
     } else {
-        writer.write_all(text.as_bytes())
+        writer.write_all(text)
     }
 }
 
@@ -19,28 +20,9 @@ fn c_str_eq(s: &[u8], expected: &str) -> bool {
     c_bytes(s) == expected.as_bytes()
 }
 
-/// Arguments for the commands that still take `String` arguments. These
-/// commands reject arguments that are not valid UTF-8.
-fn string_args(argv: &[Vec<u8>], first_index: usize) -> io::Result<Vec<String>> {
-    argv.iter()
-        .enumerate()
-        .map(|(index, arg)| {
-            String::from_utf8(arg.clone()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "command-line argument {} is not valid UTF-8",
-                        first_index + index
-                    ),
-                )
-            })
-        })
-        .collect()
-}
-
 fn write_command_result<W: Write, E: Write>(
     ret: i32,
-    out: &str,
+    out: &[u8],
     stdout: &mut W,
     stderr: &mut E,
 ) -> io::Result<()> {
@@ -104,12 +86,12 @@ fn run_with_diag<W: Write, E: Write>(
             crate::map_main::main_map_write_diag(&argv[1..], &mut buffered_stdout, diag);
         buffered_stdout.flush()?;
         stderr.write_all(&diag.take_buffered())?;
-        if !out.is_empty() && (ret == 0 || out.starts_with("@HD\t")) {
+        if !out.is_empty() && (ret == 0 || out.starts_with(b"@HD\t")) {
             write_to(buffered_stdout.get_mut(), &out)?;
         } else if !out.is_empty() {
             write_to(stderr, &out)?;
         }
-        skip_main_footer = ret == 0 && out == format!("{}\n", crate::main::MB_VERSION);
+        skip_main_footer = ret == 0 && out == format!("{}\n", crate::main::MB_VERSION).as_bytes();
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "mem") {
@@ -118,7 +100,7 @@ fn run_with_diag<W: Write, E: Write>(
             crate::map_main::main_mem_write_diag(&argv[1..], &mut buffered_stdout, diag);
         buffered_stdout.flush()?;
         stderr.write_all(&diag.take_buffered())?;
-        if !out.is_empty() && (ret == 0 || out.starts_with("@HD\t")) {
+        if !out.is_empty() && (ret == 0 || out.starts_with(b"@HD\t")) {
             write_to(buffered_stdout.get_mut(), &out)?;
         } else if !out.is_empty() {
             write_to(stderr, &out)?;
@@ -127,7 +109,7 @@ fn run_with_diag<W: Write, E: Write>(
         0
     } else if c_str_eq(&argv[1], "fastmap") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, out) = crate::fastmap::main_fastmap_write_bytes(&argv[1..], &mut buffered_stdout);
+        let (ret, out) = crate::fastmap::main_fastmap_write(&argv[1..], &mut buffered_stdout);
         buffered_stdout.flush()?;
         if !out.is_empty() && ret == 0 {
             write_to(buffered_stdout.get_mut(), &out)?;
@@ -144,46 +126,45 @@ fn run_with_diag<W: Write, E: Write>(
         writeln!(stdout, "{}", crate::main::MB_VERSION)?;
         0
     } else if c_str_eq(&argv[1], "index") {
-        let (ret, out) = crate::index::main_index(&string_args(&argv[1..], 1)?);
+        let (ret, out) = crate::index::main_index(&argv[1..]);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "fa2bit") {
-        let (ret, out) = crate::index::main_fa2bit(&string_args(&argv[1..], 1)?);
+        let (ret, out) = crate::index::main_fa2bit(&argv[1..]);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "genraw") {
-        let (ret, out) = crate::index::main_genraw(&string_args(&argv[1..], 1)?);
+        let (ret, out) = crate::index::main_genraw(&argv[1..]);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "raw2bwt") {
-        let (ret, out) = crate::index::main_raw2bwt(&string_args(&argv[1..], 1)?);
+        let (ret, out) = crate::index::main_raw2bwt(&argv[1..]);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "genbwt") {
-        let (ret, out) = crate::index::main_genbwt(&string_args(&argv[1..], 1)?);
+        let (ret, out) = crate::index::main_genbwt(&argv[1..]);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "gensa") {
-        let (ret, out) = crate::index::main_gensa(&string_args(&argv[1..], 1)?);
+        let (ret, out) = crate::index::main_gensa(&argv[1..]);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "getref") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, err) = crate::main::main_getref_write_bytes(&argv[1..], &mut buffered_stdout);
+        let (ret, err) = crate::main::main_getref_write(&argv[1..], &mut buffered_stdout);
         buffered_stdout.flush()?;
         write_to(stderr, &err)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "bench") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let args = string_args(&argv[1..], 1)?;
-        let (ret, out, err) = crate::main::main_bench_write(&args, &mut buffered_stdout)?;
+        let (ret, out, err) = crate::main::main_bench_write(&argv[1..], &mut buffered_stdout)?;
         write_to(&mut buffered_stdout, &out)?;
         buffered_stdout.flush()?;
         write_to(stderr, &err)?;
@@ -254,13 +235,6 @@ mod tests {
             arg_bytes(&argv),
             vec![b"minibwa".to_vec(), vec![b'x', 0xff]]
         );
-    }
-
-    #[test]
-    fn string_only_commands_report_the_non_utf8_argument() {
-        let error = string_args(&[b"index".to_vec(), vec![0xff]], 1).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("argument 2"));
     }
 
     #[test]

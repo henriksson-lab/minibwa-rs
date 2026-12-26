@@ -1,6 +1,6 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
-use crate::bseq::append_kseq_line;
+use crate::bseq::{append_kseq_line, append_kseq_seq_line};
 use crate::gzip::open_maybe_gzip;
 use crate::kommon::KOM_NT4_TABLE;
 use std::fs::File;
@@ -506,16 +506,6 @@ fn c_str_len(s: &[u8]) -> usize {
     c_string_prefix(s).len()
 }
 
-fn strip_line_ending(mut line: Vec<u8>) -> Vec<u8> {
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    line
-}
-
 fn read_one<R: BufRead + ?Sized>(reader: &mut R) -> io::Result<Option<u8>> {
     let buf = reader.fill_buf()?;
     if buf.is_empty() {
@@ -541,14 +531,30 @@ fn read_kseq_record<R: BufRead + ?Sized>(
         },
     };
 
-    let mut header = Vec::new();
-    reader.read_until(b'\n', &mut header)?;
-    let header = strip_line_ending(header);
-    let split = header
-        .iter()
-        .position(|&b| is_c_isspace_byte(b))
-        .unwrap_or(header.len());
-    let name = c_string_prefix(&header[..split]).to_vec();
+    // kseq_read: `ks_getuntil(ks, KS_SEP_SPACE, &name, &c)` returns -1 when
+    // nothing follows the header character, so that record is dropped.
+    if reader.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    let mut raw_name = Vec::new();
+    let mut delimiter = None;
+    while let Some(b) = read_one(reader)? {
+        if is_c_isspace_byte(b) {
+            delimiter = Some(b);
+            break;
+        }
+        raw_name.push(b);
+    }
+    // The comment is the rest of the line unless the name ended it. kseq
+    // trims a trailing CR only when the comment is longer than one byte.
+    let mut raw_comment = Vec::new();
+    if delimiter != Some(b'\n') {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line)? > 0 {
+            append_kseq_line(&mut raw_comment, &line);
+        }
+    }
+    let name = c_string_prefix(&raw_name).to_vec();
     #[cfg(feature = "validateinput")]
     if name.is_empty() {
         return Err(io::Error::new(
@@ -556,16 +562,7 @@ fn read_kseq_record<R: BufRead + ?Sized>(
             "empty reference record name",
         ));
     }
-    let comment = if split < header.len() {
-        let comm = c_string_prefix(&header[split + 1..]).to_vec();
-        if comm.is_empty() {
-            None
-        } else {
-            Some(comm)
-        }
-    } else {
-        None
-    };
+    let comment = Some(c_string_prefix(&raw_comment).to_vec()).filter(|comm| !comm.is_empty());
 
     let mut seq = Vec::new();
     let mut line = Vec::new();
@@ -579,6 +576,10 @@ fn read_kseq_record<R: BufRead + ?Sized>(
             b'+' => {
                 line.clear();
                 reader.read_until(b'\n', &mut line)?;
+                // kseq_read returns -2 when the '+' line has no newline.
+                if line.last() != Some(&b'\n') {
+                    return malformed_reference_quality();
+                }
                 let mut qual = Vec::new();
                 while qual.len() < seq.len() {
                     line.clear();
@@ -597,7 +598,8 @@ fn read_kseq_record<R: BufRead + ?Sized>(
                 line.clear();
                 line.push(ch);
                 reader.read_until(b'\n', &mut line)?;
-                append_kseq_line(&mut seq, &line);
+                // A final byte with no newline after it skips the CR trim.
+                append_kseq_seq_line(&mut seq, &line);
             }
         }
         c = read_one(reader)?;
@@ -1169,6 +1171,51 @@ mod tests {
         let mut reader = &b"@ctg\nACGT\n>next\nACGT\n"[..];
         let result = read_kseq_record(&mut reader, &mut None);
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
+
+    fn kseq_records(input: &[u8]) -> Vec<KseqRecord> {
+        let mut reader = input;
+        let mut last_char = None;
+        let mut records = Vec::new();
+        while let Some(rec) = read_kseq_record(&mut reader, &mut last_char).unwrap() {
+            records.push(rec);
+        }
+        records
+    }
+
+    #[test]
+    fn final_lone_cr_sequence_line_is_kept_like_kseq() {
+        // ks_getuntil2 returns at EOF before its CR trim, so kseq keeps it.
+        let records = kseq_records(b">c1 x\nACGT\nAC\n\r");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, b"ACGTAC\r");
+        // A CR that ends a longer line, or has a newline after it, is trimmed.
+        let records = kseq_records(b">c1\nACGT\r\n\r\nAC\r");
+        assert_eq!(records[0].seq, b"ACGTAC");
+    }
+
+    #[test]
+    fn header_cr_and_eof_handling_match_kseq() {
+        // A comment that is a lone CR is kept; longer ones lose a final CR.
+        let records = kseq_records(b">c1 \r\nAC\n>c2 xy\r\nGT\n>c3\r\nTT\n");
+        let comments = records
+            .iter()
+            .map(|rec| rec.comment.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(comments, [Some(&b"\r"[..]), Some(b"xy"), None]);
+        assert_eq!(records[2].name, b"c3");
+        // A header character at EOF starts no record.
+        let records = kseq_records(b">c1\nACGT\n>");
+        assert_eq!(records.len(), 1);
+    }
+
+    #[cfg(not(feature = "validateinput"))]
+    #[test]
+    fn fastq_plus_line_without_newline_ends_import_like_kseq() {
+        // kseq_read returns -2 here even though the sequence is empty.
+        let records = kseq_records(b">c1\nACGT\n@r\n+");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, b"c1");
     }
 
     #[test]

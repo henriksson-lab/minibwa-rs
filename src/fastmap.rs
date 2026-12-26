@@ -38,7 +38,7 @@ impl RawKseqReader {
         Self::try_open(path.as_bytes()).ok()
     }
 
-    fn try_open(path: &[u8]) -> io::Result<Self> {
+    pub(crate) fn try_open(path: &[u8]) -> io::Result<Self> {
         let path = cstr_bytes(path);
         let raw: Box<dyn Read + Send> = if path == b"-" {
             Box::new(io::stdin())
@@ -202,13 +202,13 @@ fn ks_put_i32(out: &mut kstring_t, x: i32) {
 
 fn emit_kstring(
     out: &kstring_t,
-    emitted: &mut String,
+    emitted: &mut Vec<u8>,
     output_writer: &mut Option<&mut dyn Write>,
 ) -> io::Result<()> {
     if let Some(writer) = output_writer.as_deref_mut() {
         writer.write_all(&out.s[..out.l])?;
     } else {
-        emitted.push_str(&String::from_utf8_lossy(&out.s[..out.l]));
+        emitted.extend_from_slice(&out.s[..out.l]);
     }
     Ok(())
 }
@@ -321,8 +321,8 @@ pub fn process_batch(
     max_size_out: i32,
     sa: &mut [u64],
     out: &mut kstring_t,
-) -> String {
-    let mut emitted = String::new();
+) -> Vec<u8> {
+    let mut emitted = Vec::new();
     let mut tq = tiny_queue_t::default();
     let mut output_writer = None;
     if process_batch_append(
@@ -342,7 +342,7 @@ pub fn process_batch(
     {
         emitted
     } else {
-        String::new()
+        Vec::new()
     }
 }
 
@@ -355,7 +355,7 @@ fn process_batch_append(
     max_size_out: i32,
     sa: &mut [u64],
     out: &mut kstring_t,
-    emitted: &mut String,
+    emitted: &mut Vec<u8>,
     tq: &mut tiny_queue_t,
     output_writer: &mut Option<&mut dyn Write>,
 ) -> io::Result<()> {
@@ -391,30 +391,33 @@ pub fn usage_fastmap(
 }
 
 /// Original C global function `main_fastmap` from `minibwa/fastmap.c:73`.
-pub fn main_fastmap(argv: &[String]) -> (i32, String) {
-    main_fastmap_inner(&string_args_to_bytes(argv), None)
+///
+/// Arguments are raw bytes (`String`, `&str` and `Vec<u8>` all work). Returns
+/// the status and the output, or the message text, as raw bytes.
+pub fn main_fastmap<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
+    main_fastmap_inner(&args_to_bytes(argv), None)
 }
 
-pub fn main_fastmap_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
-    main_fastmap_inner(&string_args_to_bytes(argv), Some(output_writer))
-}
-
-/// `fastmap` with raw byte arguments, as the command-line dispatcher passes them.
-pub(crate) fn main_fastmap_write_bytes(
-    argv: &[Vec<u8>],
+/// [`main_fastmap`] writing the output to `output_writer`.
+pub fn main_fastmap_write<A: AsRef<[u8]>>(
+    argv: &[A],
     output_writer: &mut dyn Write,
-) -> (i32, String) {
-    main_fastmap_inner(argv, Some(output_writer))
+) -> (i32, Vec<u8>) {
+    main_fastmap_inner(&args_to_bytes(argv), Some(output_writer))
 }
 
-fn string_args_to_bytes(argv: &[String]) -> Vec<Vec<u8>> {
-    argv.iter().map(|arg| arg.as_bytes().to_vec()).collect()
+fn args_to_bytes<A: AsRef<[u8]>>(argv: &[A]) -> Vec<Vec<u8>> {
+    argv.iter().map(|arg| arg.as_ref().to_vec()).collect()
+}
+
+fn fastmap_message(parts: &[&[u8]]) -> (i32, Vec<u8>) {
+    (1, parts.concat())
 }
 
 fn main_fastmap_inner(
     argv: &[Vec<u8>],
     mut output_writer: Option<&mut dyn Write>,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     let long_opts = [ko_longopt_t {
         name: Some("help".into()),
         has_arg: 0,
@@ -441,44 +444,46 @@ fn main_fastmap_inner(
         } else if c == 'b' as i32 {
             max_seq = kom_atoi(&String::from_utf8_lossy(o.arg.as_deref().unwrap_or(b"0")));
         } else if c == 901 {
-            return usage_fastmap(true, min_len, min_occ, max_size_out, max_seq);
+            let (ret, text) = usage_fastmap(true, min_len, min_occ, max_size_out, max_seq);
+            return (ret, text.into_bytes());
         }
     }
     if argc - o.ind < 2 {
-        return usage_fastmap(false, min_len, min_occ, max_size_out, max_seq);
+        let (ret, text) = usage_fastmap(false, min_len, min_occ, max_size_out, max_seq);
+        return (ret, text.into_bytes());
     }
     if !(1..=i32::MAX / 2).contains(&min_len) {
-        return (1, "[ERROR] invalid minimum seed length\n".to_string());
+        return (1, b"[ERROR] invalid minimum seed length\n".to_vec());
     }
     if max_size_out < 0 {
         return (
             1,
-            "[ERROR] maximum coordinate interval size must be nonnegative\n".to_string(),
+            b"[ERROR] maximum coordinate interval size must be nonnegative\n".to_vec(),
         );
     }
-    let prefix_bytes = cstr_bytes(&args[o.ind as usize]);
-    let prefix = String::from_utf8_lossy(prefix_bytes);
-    let Some(idx) = mb_idx_load(&crate::kommon::c_bytes_path(prefix_bytes), 0) else {
-        return (1, format!("[ERROR] failed to load index '{prefix}'\n"));
+    let prefix = cstr_bytes(&args[o.ind as usize]);
+    let Some(idx) = mb_idx_load(&crate::kommon::c_bytes_path(prefix), 0) else {
+        return fastmap_message(&[b"[ERROR] failed to load index '", prefix, b"'\n"]);
     };
     if max_size_out > 0 && idx.bwt.sa.is_empty() {
-        return (
-            1,
-            format!("[ERROR] index '{prefix}' has no sampled suffix array\n"),
-        );
+        return fastmap_message(&[
+            b"[ERROR] index '",
+            prefix,
+            b"' has no sampled suffix array\n",
+        ]);
     }
-    let reads_path_bytes = cstr_bytes(&args[o.ind as usize + 1]);
-    let reads_path = String::from_utf8_lossy(reads_path_bytes);
-    let mut fp = match RawKseqReader::try_open(reads_path_bytes) {
+    let reads_path = cstr_bytes(&args[o.ind as usize + 1]);
+    let mut fp = match RawKseqReader::try_open(reads_path) {
         Ok(fp) => fp,
         Err(error) => {
-            return (
-                1,
-                format!("[ERROR] failed to open read file '{reads_path}': {error}\n"),
-            );
+            return fastmap_message(&[
+                b"[ERROR] failed to open read file '",
+                reads_path,
+                format!("': {error}\n").as_bytes(),
+            ]);
         }
     };
-    let mut emitted = String::new();
+    let mut emitted = Vec::new();
     let mut out = kstring_t::default();
     let mut sa = vec![0u64; max_size_out as usize];
     let mut tq = tiny_queue_t::default();
@@ -493,10 +498,11 @@ fn main_fastmap_inner(
             Ok(Some(record)) => record,
             Ok(None) => break,
             Err(error) => {
-                return (
-                    1,
-                    format!("[ERROR] failed to read '{reads_path}': {error}\n"),
-                );
+                return fastmap_message(&[
+                    b"[ERROR] failed to read '",
+                    reads_path,
+                    format!("': {error}\n").as_bytes(),
+                ]);
             }
         };
         if max_seq > 1 {
@@ -516,7 +522,7 @@ fn main_fastmap_inner(
                 ) {
                     return (
                         1,
-                        format!("[ERROR] failed to write fastmap output: {error}\n"),
+                        format!("[ERROR] failed to write fastmap output: {error}\n").into_bytes(),
                     );
                 }
                 n_seq = 0;
@@ -559,7 +565,7 @@ fn main_fastmap_inner(
             if let Err(error) = emit_kstring(&out, &mut emitted, &mut output_writer) {
                 return (
                     1,
-                    format!("[ERROR] failed to write fastmap output: {error}\n"),
+                    format!("[ERROR] failed to write fastmap output: {error}\n").into_bytes(),
                 );
             }
         }
@@ -580,7 +586,7 @@ fn main_fastmap_inner(
         ) {
             return (
                 1,
-                format!("[ERROR] failed to write fastmap output: {error}\n"),
+                format!("[ERROR] failed to write fastmap output: {error}\n").into_bytes(),
             );
         }
     }
@@ -588,7 +594,7 @@ fn main_fastmap_inner(
         if let Err(error) = writer.flush() {
             return (
                 1,
-                format!("[ERROR] failed to write fastmap output: {error}\n"),
+                format!("[ERROR] failed to write fastmap output: {error}\n").into_bytes(),
             );
         }
     }
@@ -628,6 +634,7 @@ mod tests {
         for batch_size in ["1", "2"] {
             let args = ["fastmap", "-l", "0", "-b", batch_size, "index", "reads"].map(String::from);
             let (status, error) = main_fastmap(&args);
+            let error = String::from_utf8(error).unwrap();
             assert_eq!(status, 1);
             assert!(error.contains("invalid minimum seed length"), "{error}");
         }
@@ -699,6 +706,7 @@ mod tests {
             fq.to_string_lossy().into_owned(),
         ];
         let (ret, out) = main_fastmap(&args);
+        let out = String::from_utf8(out).unwrap();
         assert_eq!(ret, 0);
         assert!(out.starts_with("SQ\tr0\t"));
         assert!(out.contains("\nEM\t"));
@@ -788,5 +796,27 @@ mod tests {
         assert!(reader.read().is_none());
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn main_fastmap_returns_non_utf8_read_names_unchanged() {
+        let fa = std::env::temp_dir().join(format!(
+            "minibwa_rs_fastmap_raw_name_{}.fa",
+            std::process::id()
+        ));
+        std::fs::write(
+            &fa,
+            b">r\xe9 c\nGATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT\n",
+        )
+        .unwrap();
+        let fa_arg = fa.to_str().unwrap().as_bytes().to_vec();
+        let (ret, out) = main_fastmap(&[b"fastmap".to_vec(), b"minibwa/chrM-human".to_vec(), fa_arg]);
+        let _ = std::fs::remove_file(&fa);
+        assert_eq!(ret, 0);
+        assert!(out.starts_with(b"SQ\tr\xe9\t50\n"));
+
+        let (ret, out) = main_fastmap(&[&b"fastmap"[..], b"idx\xff", b"reads"]);
+        assert_eq!(ret, 1);
+        assert_eq!(out, b"[ERROR] failed to load index 'idx\xff'\n");
     }
 }

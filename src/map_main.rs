@@ -50,8 +50,8 @@ fn c_bytes(s: &[u8]) -> &[u8] {
     &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
 }
 
-fn string_args_to_bytes(argv: &[String]) -> Vec<Vec<u8>> {
-    argv.iter().map(|arg| arg.as_bytes().to_vec()).collect()
+fn args_to_bytes<A: AsRef<[u8]>>(argv: &[A]) -> Vec<Vec<u8>> {
+    argv.iter().map(|arg| arg.as_ref().to_vec()).collect()
 }
 
 fn c_str(s: &str) -> &str {
@@ -96,7 +96,7 @@ pub struct pipeline_t<'a, 'w, 'p> {
     pub fp: Vec<mb_bseq_file_t>,
     pub idx: &'a mb_idx_t,
     pub worker_pool: Option<&'p ThreadPool>,
-    pub output: String,
+    pub output: Vec<u8>,
     pub output_writer: Option<&'w mut dyn Write>,
     pub(crate) diag: Diag,
 }
@@ -832,7 +832,7 @@ fn worker_pipeline<'a, 'w, 'p>(
                     }
                 }
             } else {
-                p.output.push_str(&String::from_utf8_lossy(&out.s[..out.l]));
+                p.output.extend_from_slice(&out.s[..out.l]);
                 out.l = 0;
             }
         }
@@ -908,15 +908,19 @@ fn open_bseqs(inputs: &[&[u8]]) -> io::Result<Vec<mb_bseq_file_t>> {
 }
 
 /// Original C global function `mb_map_file` from `minibwa/map-main.c:248`.
-pub fn mb_map_file(
+///
+/// Input file names are raw bytes (`&str`, `String` and `&[u8]` all work).
+/// Returns the status and, when no output file is given, the mapping output
+/// as raw bytes; read and reference names are passed through unchanged.
+pub fn mb_map_file<P: AsRef<[u8]>>(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     n: i32,
-    fn_: &[&str],
+    fn_: &[P],
     fn_out: Option<&str>,
     hdr: Option<&str>,
-) -> (i32, String) {
-    let fn_ = fn_.iter().map(|name| name.as_bytes()).collect::<Vec<_>>();
+) -> (i32, Vec<u8>) {
+    let fn_ = fn_.iter().map(|name| name.as_ref()).collect::<Vec<_>>();
     map_file(
         opt,
         idx,
@@ -938,10 +942,10 @@ fn map_file(
     hdr: MappingHeader<'_>,
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     let worker_pool = match build_worker_pool(opt) {
         Ok(pool) => pool,
-        Err(error) => return (-1, format!("ERROR: {error}\n")),
+        Err(error) => return (-1, format!("ERROR: {error}\n").into_bytes()),
     };
     map_file_with_pool(
         opt,
@@ -967,16 +971,17 @@ fn build_worker_pool(opt: &mb_opt_t) -> io::Result<Option<ThreadPool>> {
         .map_err(io::Error::other)
 }
 
-pub fn mb_map_file_with_pool(
+/// [`mb_map_file`] using `worker_pool` for the mapping threads.
+pub fn mb_map_file_with_pool<P: AsRef<[u8]>>(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     n: i32,
-    fn_: &[&str],
+    fn_: &[P],
     fn_out: Option<&str>,
     hdr: Option<&str>,
     worker_pool: Option<&ThreadPool>,
-) -> (i32, String) {
-    let fn_ = fn_.iter().map(|name| name.as_bytes()).collect::<Vec<_>>();
+) -> (i32, Vec<u8>) {
+    let fn_ = fn_.iter().map(|name| name.as_ref()).collect::<Vec<_>>();
     map_file_with_pool(
         opt,
         idx,
@@ -1000,12 +1005,12 @@ fn map_file_with_pool(
     worker_pool: Option<&ThreadPool>,
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     if n < 1 {
-        return (-1, String::new());
+        return (-1, Vec::new());
     }
     if opt.n_thread <= 0 {
-        return (-1, "ERROR: thread count must be positive\n".into());
+        return (-1, b"ERROR: thread count must be positive\n".to_vec());
     }
     let output_file = if let Some(name) = fn_out {
         let name = c_bytes(name);
@@ -1020,10 +1025,12 @@ fn map_file_with_pool(
                         .unwrap_or_else(|| error.to_string());
                     return (
                         -1,
-                        format!(
-                            "ERROR: failed to open file '{}' for writing: {reason}\n",
-                            String::from_utf8_lossy(name)
-                        ),
+                        [
+                            &b"ERROR: failed to open file '"[..],
+                            name,
+                            format!("' for writing: {reason}\n").as_bytes(),
+                        ]
+                        .concat(),
                     );
                 }
             }
@@ -1034,13 +1041,13 @@ fn map_file_with_pool(
         None
     };
     let Some(inputs) = fn_.get(..n as usize) else {
-        return (-1, String::new());
+        return (-1, Vec::new());
     };
     let fp = match open_bseqs_with_diag(inputs, diag) {
         Ok(fp) => fp,
         Err(error) => {
             diagln!(diag, LEVEL_ERROR, "{error}");
-            return (-1, String::new());
+            return (-1, Vec::new());
         }
     };
     let result = match output_file {
@@ -1051,17 +1058,17 @@ fn map_file_with_pool(
     };
     match result {
         Ok(output) => (0, output),
-        Err(error) => (-1, format!("ERROR: {error}\n")),
+        Err(error) => (-1, format!("ERROR: {error}\n").into_bytes()),
     }
 }
 
 /// Map one or more FASTA or FASTQ inputs to a writer, returning filesystem, read,
 /// thread creation, and output errors. Supply a Rayon pool to reuse its threads.
 /// If the supplied SAM header has a single read group, its ID tags the records.
-pub fn try_mb_map_file_write(
+pub fn try_mb_map_file_write<P: AsRef<[u8]>>(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
-    inputs: &[&str],
+    inputs: &[P],
     writer: &mut dyn Write,
     header: Option<&str>,
     pool: Option<&ThreadPool>,
@@ -1073,10 +1080,7 @@ pub fn try_mb_map_file_write(
         ));
     }
     let diag = Diag::process();
-    let inputs = inputs
-        .iter()
-        .map(|name| name.as_bytes())
-        .collect::<Vec<_>>();
+    let inputs = inputs.iter().map(|name| name.as_ref()).collect::<Vec<_>>();
     let fp = open_bseqs_with_diag(&inputs, &diag)?;
     let own_pool = if pool.is_none() {
         build_worker_pool(opt)?
@@ -1140,7 +1144,7 @@ fn run_map_pipeline(
     worker_pool: Option<&ThreadPool>,
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
-) -> io::Result<String> {
+) -> io::Result<Vec<u8>> {
     let prefetch = fp.iter().all(|input| input.is_regular_file);
     run_map_pipeline_with_source(
         opt,
@@ -1165,7 +1169,7 @@ fn run_map_pipeline_with_source(
     diag: &Diag,
     mut read_batch: Option<&mut BatchReader<'_>>,
     prefetch: bool,
-) -> io::Result<String> {
+) -> io::Result<Vec<u8>> {
     opt.validate_mapping_options()?;
     validate_mapping_index(idx)?;
     let mut chaining;
@@ -1199,9 +1203,9 @@ fn run_map_pipeline_with_source(
         diag: diag.clone(),
     };
     let output = if output_writer.is_none() {
-        String::from_utf8_lossy(header_text).into_owned()
+        header_text.to_vec()
     } else {
-        String::new()
+        Vec::new()
     };
     // Keep I/O on the caller for streams, where read-ahead can block indefinitely,
     // and inside the mapping pool, where a waiting caller could occupy its last worker.
@@ -1213,7 +1217,7 @@ fn run_map_pipeline_with_source(
             let (map_tx, map_rx) = mpsc::sync_channel(2);
             let read_worker =
                 std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
-                    let mut read_pl = new_pipeline(fp, String::new(), None);
+                    let mut read_pl = new_pipeline(fp, Vec::new(), None);
                     while let Some(step) =
                         read_mapping_step(&mut read_pl, read_batch.as_deref_mut())?
                     {
@@ -1230,7 +1234,7 @@ fn run_map_pipeline_with_source(
                 })?;
             let map_worker =
                 std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
-                    let mut map_pl = new_pipeline(Vec::new(), String::new(), None);
+                    let mut map_pl = new_pipeline(Vec::new(), Vec::new(), None);
                     while let Ok(step) =
                         crate::stage_time::measure(crate::stage_time::Bucket::PipeMapRecv, || {
                             read_rx.recv()
@@ -1549,15 +1553,20 @@ fn set_ins_size(opt: &mut mb_opt_t, arg: &str) -> Result<(), String> {
 }
 
 /// Original C global function `main_map` from `minibwa/map-main.c:351`.
-pub fn main_map(argv: &[String]) -> (i32, String) {
-    main_map_impl(&string_args_to_bytes(argv), None, &Diag::process())
+///
+/// Arguments are raw bytes (`String`, `&str` and `Vec<u8>` all work), so file
+/// names and `-R`/`-H` values need not be valid UTF-8. Returns the status and
+/// either the mapping output (when writing to stdout) or the message text, as
+/// raw bytes.
+pub fn main_map<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
+    main_map_impl(&args_to_bytes(argv), None, &Diag::process())
 }
 
 fn main_map_impl(
     argv: &[Vec<u8>],
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     let opt_str = "x:o:k:c:m:p:A:B:U:b:O:E:t:K:N:PyYR:H:aul:w:W:g:5s:fI:";
     let long_options = [
         ko_longopt_t {
@@ -1682,20 +1691,26 @@ fn main_map_impl(
             break;
         }
         if c == 'x' as i32 {
-            let preset = String::from_utf8_lossy(o.arg.as_deref().unwrap_or_default());
+            let preset_bytes = o.arg.as_deref().unwrap_or_default();
+            let preset = String::from_utf8_lossy(preset_bytes);
             if mb_opt_preset(&mut mo, &preset) < 0 {
-                return (1, format!("[ERROR] unknown preset '{}'\n", c_str(&preset)));
+                return (
+                    1,
+                    [&b"[ERROR] unknown preset '"[..], c_bytes(preset_bytes), b"'\n"].concat(),
+                );
             }
         } else if c == ':' as i32 {
-            return (1, "[ERROR] missing option argument\n".to_string());
+            return (1, b"[ERROR] missing option argument\n".to_vec());
         } else if c == '?' as i32 {
             let i = o.erri as usize;
             return (
                 1,
-                format!(
-                    "[ERROR] unknown option in \"{}\"\n",
-                    String::from_utf8_lossy(args.get(i).map(|s| c_bytes(s)).unwrap_or_default())
-                ),
+                [
+                    &b"[ERROR] unknown option in \""[..],
+                    args.get(i).map(|s| c_bytes(s)).unwrap_or_default(),
+                    b"\"\n",
+                ]
+                .concat(),
             );
         }
     }
@@ -1763,7 +1778,7 @@ fn main_map_impl(
             hdr_ins = mb_insert_hdr(arg_bytes);
         } else if c == 'I' as i32 {
             if let Err(error) = set_ins_size(&mut mo, arg) {
-                return (1, format!("ERROR: {error}\n"));
+                return (1, format!("ERROR: {error}\n").into_bytes());
             }
         } else if c == 'K' as i32 {
             let (x, used) = kom_parse_num(arg);
@@ -1860,12 +1875,12 @@ fn main_map_impl(
         } else if c == 606 {
             KOM_DBG_FLAG.fetch_or(MB_DBG_AN_POS, Ordering::Relaxed);
         } else if c == 901 {
-            return (0, MB_VERSION.to_string() + "\n");
+            return (0, format!("{MB_VERSION}\n").into_bytes());
         } else if c == 902 {
             let (ret, text) = usage(true, &mo);
-            return (ret, text);
+            return (ret, text.into_bytes());
         } else if c == ':' as i32 || c == '?' as i32 {
-            return (1, String::new());
+            return (1, Vec::new());
         }
     }
     if (mo.flag & MB_F_NO_ALN) != 0 {
@@ -1873,7 +1888,7 @@ fn main_map_impl(
     }
     if argc - o.ind < 2 {
         let (ret, text) = usage(false, &mo);
-        return (ret, text);
+        return (ret, text.into_bytes());
     }
     let is_meth = ((mo.flag & MB_F_METH) != 0) as i32;
     let idx = if use_mmap != 0 {
@@ -1884,10 +1899,12 @@ fn main_map_impl(
     let Some(idx) = idx else {
         return (
             1,
-            format!(
-                "ERROR: failed to load index '{}'\n",
-                String::from_utf8_lossy(&args[o.ind as usize])
-            ),
+            [
+                &b"ERROR: failed to load index '"[..],
+                c_bytes(&args[o.ind as usize]),
+                b"'\n",
+            ]
+            .concat(),
         );
     };
     diagln!(
@@ -1914,7 +1931,7 @@ fn main_map_impl(
             Ok(read_group) => read_group,
             Err(error) => {
                 diagln!(diag, LEVEL_ERROR, "{error}");
-                return (1, String::new());
+                return (1, Vec::new());
             }
         };
         if !hdr_ins.is_empty() {
@@ -1952,7 +1969,7 @@ fn main_map_impl(
         if writes_to_stdout {
             body
         } else {
-            String::new()
+            Vec::new()
         },
     )
 }
@@ -2045,15 +2062,16 @@ pub fn usage_mem(to_stdout: bool, opt: &mb_opt_t) -> (i32, String) {
     (if to_stdout { 0 } else { 1 }, out)
 }
 
-pub fn main_mem(argv: &[String]) -> (i32, String) {
-    main_mem_impl(&string_args_to_bytes(argv), None, &Diag::process())
+/// `mem`, with arguments and output as raw bytes like [`main_map`].
+pub fn main_mem<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
+    main_mem_impl(&args_to_bytes(argv), None, &Diag::process())
 }
 
 fn main_mem_impl(
     argv: &[Vec<u8>],
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     let opt_str = "t:k:w:d:r:y:c:D:W:m:SPA:B:O:E:L:U:x:pR:H:o:j5qK:v:T:h:z:aCVYMuI:";
     let argc = argv.len() as i32;
     let mut args = argv.to_vec();
@@ -2119,7 +2137,7 @@ fn main_mem_impl(
             mo.flag |= MB_F_SUPP_SOFT;
         } else if c == 'I' as i32 {
             if let Err(error) = set_ins_size(&mut mo, arg) {
-                return (1, format!("ERROR: {error}\n"));
+                return (1, format!("ERROR: {error}\n").into_bytes());
             }
         } else if c == ':' as i32 || c == '?' as i32 {
             // C ignores these and continues; say so instead of staying silent.
@@ -2148,7 +2166,7 @@ fn main_mem_impl(
     }
     if argc - o.ind < 2 {
         let (ret, text) = usage_mem(false, &mo);
-        return (ret, text);
+        return (ret, text.into_bytes());
     }
 
     let Some(idx) = mb_idx_load(
@@ -2157,10 +2175,12 @@ fn main_mem_impl(
     ) else {
         return (
             1,
-            format!(
-                "ERROR: failed to load index '{}'\n",
-                String::from_utf8_lossy(&args[o.ind as usize])
-            ),
+            [
+                &b"ERROR: failed to load index '"[..],
+                c_bytes(&args[o.ind as usize]),
+                b"'\n",
+            ]
+            .concat(),
         );
     };
     diagln!(
@@ -2182,7 +2202,7 @@ fn main_mem_impl(
         Ok(read_group) => read_group,
         Err(error) => {
             diagln!(diag, LEVEL_ERROR, "{error}");
-            return (1, String::new());
+            return (1, Vec::new());
         }
     };
     if !hdr_ins.is_empty() {
@@ -2221,22 +2241,31 @@ fn main_mem_impl(
         if writes_to_stdout {
             body
         } else {
-            String::new()
+            Vec::new()
         },
     )
 }
 
-pub fn main_map_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
+/// [`main_map`] writing the mapping output to `output_writer`. Returns the
+/// status and any remaining stdout or stderr text.
+pub fn main_map_write<A: AsRef<[u8]>>(
+    argv: &[A],
+    output_writer: &mut dyn Write,
+) -> (i32, Vec<u8>) {
     main_map_impl(
-        &string_args_to_bytes(argv),
+        &args_to_bytes(argv),
         Some(output_writer),
         &Diag::process(),
     )
 }
 
-pub fn main_mem_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
+/// [`main_mem`] writing the mapping output to `output_writer`.
+pub fn main_mem_write<A: AsRef<[u8]>>(
+    argv: &[A],
+    output_writer: &mut dyn Write,
+) -> (i32, Vec<u8>) {
     main_mem_impl(
-        &string_args_to_bytes(argv),
+        &args_to_bytes(argv),
         Some(output_writer),
         &Diag::process(),
     )
@@ -2247,7 +2276,7 @@ pub(crate) fn main_map_write_diag(
     argv: &[Vec<u8>],
     output_writer: &mut dyn Write,
     diag: &Diag,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     main_map_impl(argv, Some(output_writer), diag)
 }
 
@@ -2256,12 +2285,17 @@ pub(crate) fn main_mem_write_diag(
     argv: &[Vec<u8>],
     output_writer: &mut dyn Write,
     diag: &Diag,
-) -> (i32, String) {
+) -> (i32, Vec<u8>) {
     main_mem_impl(argv, Some(output_writer), diag)
 }
 
 #[cfg(test)]
 mod tests {
+    /// Test output that is expected to be UTF-8, as text.
+    fn text((status, out): (i32, Vec<u8>)) -> (i32, String) {
+        (status, String::from_utf8(out).expect("UTF-8 output"))
+    }
+
     use super::*;
     use crate::map_algo::mb_idx_load;
     use crate::options::{mb_opt_init, MB_F_NO_ALN};
@@ -2401,12 +2435,12 @@ mod tests {
                     resume: Some(wait),
                 };
                 let (status, error) =
-                    main_map_write(&args(Some("@RG\\tID:first")), &mut writer);
+                    text(main_map_write(&args(Some("@RG\\tID:first")), &mut writer));
                 assert_eq!(status, 0, "{error}");
                 String::from_utf8(writer.output).unwrap()
             });
             ready.recv().unwrap();
-            let (status, second) = main_map(&args(Some("@RG\\tID:second")));
+            let (status, second) = text(main_map(&args(Some("@RG\\tID:second"))));
             resume.send(()).unwrap();
             let first = first.join().unwrap();
             assert_eq!(status, 0);
@@ -2416,7 +2450,7 @@ mod tests {
             assert!(!second.contains("\tRG:Z:first"));
         });
 
-        let (status, out) = main_map(&args(None));
+        let (status, out) = text(main_map(&args(None)));
         assert_eq!(status, 0);
         assert!(!out.lines().any(|line| line.starts_with("@RG\t")));
         assert!(!out.contains("\tRG:Z:"));
@@ -2537,7 +2571,7 @@ mod tests {
             main_map_write(&args, &mut writer);
         }));
         assert!(result.is_err());
-        let (status, out) = main_map(&args);
+        let (status, out) = text(main_map(&args));
         assert_eq!(status, 0);
         assert!(out.starts_with("@HD\t"));
     }
@@ -2619,7 +2653,7 @@ mod tests {
             "-I".to_string(),
             "500,50,700,300".to_string(),
         ];
-        let (ret, out) = main_map(&args);
+        let (ret, out) = text(main_map(&args));
         assert_eq!(ret, 1);
         assert!(out.starts_with("Usage: minibwa map [options] <in.idx> <in.fastq>\n"));
     }
@@ -2650,7 +2684,8 @@ mod tests {
         assert!(result.is_ok());
         let (ret, out) = result.unwrap();
         assert_eq!(ret, 0);
-        assert!(out.contains("cc:Z:"));
+        // The comment byte that is not valid UTF-8 is returned unchanged.
+        assert!(out.windows(6).any(|w| w == b"cc:Z:\xff"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2668,7 +2703,7 @@ mod tests {
             index.clone(),
             reads.clone(),
         ];
-        let (ret, sam) = main_map(&base_args);
+        let (ret, sam) = text(main_map(&base_args));
         assert_eq!(ret, 0);
         assert!(sam.starts_with("@HD\tVN:1.6\tSO:unsorted\tGO:query\n"));
 
@@ -2682,7 +2717,7 @@ mod tests {
             index,
             reads,
         ];
-        let (ret, paf) = main_map(&paf_args);
+        let (ret, paf) = text(main_map(&paf_args));
         assert_eq!(ret, 0);
         assert!(!paf.starts_with("@HD\t"));
         assert!(paf
@@ -2716,8 +2751,8 @@ mod tests {
             index,
             reads,
         ];
-        let (base_ret, base_out) = main_map(&base_args);
-        let (mmap_ret, mmap_out) = main_map(&mmap_args);
+        let (base_ret, base_out) = text(main_map(&base_args));
+        let (mmap_ret, mmap_out) = text(main_map(&mmap_args));
         assert_eq!(base_ret, 0);
         assert_eq!(mmap_ret, 0);
         assert_eq!(mmap_out, base_out);
@@ -2748,8 +2783,8 @@ mod tests {
             index,
             reads,
         ];
-        let (base_ret, base_out) = main_map(&base_args);
-        let (mmap_ret, mmap_out) = main_map(&mmap_args);
+        let (base_ret, base_out) = text(main_map(&base_args));
+        let (mmap_ret, mmap_out) = text(main_map(&mmap_args));
         assert_eq!(base_ret, 0);
         assert_eq!(mmap_ret, 0);
         assert_eq!(mmap_out, base_out);
@@ -2768,7 +2803,7 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             "minibwa/test/chrM-read_1.fa.gz".to_string(),
         ];
-        let (ret, out) = main_map(&args);
+        let (ret, out) = text(main_map(&args));
         assert_eq!(ret, 0);
         assert!(out.contains("@PG\tID:minibwa\tPN:minibwa"));
         assert!(out.contains("@CO\tliteral\\header\n"));
@@ -2796,7 +2831,7 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             reads.to_string_lossy().into_owned(),
         ];
-        let (ret, returned) = main_map(&args);
+        let (ret, returned) = text(main_map(&args));
         assert_eq!(ret, 0);
         assert!(returned.is_empty());
         let written = std::fs::read_to_string(&out_path).expect("read output");
@@ -2832,7 +2867,7 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             "minibwa/test/chrM-read_1.fa.gz".to_string(),
         ];
-        let (ret, out) = main_mem(&args);
+        let (ret, out) = text(main_mem(&args));
         assert_eq!(ret, 0);
         assert!(out.starts_with("@HD\tVN:1.6\tSO:unsorted\tGO:query\n"));
         assert!(out.contains("@CO\tmem-mode\n"));
@@ -2848,10 +2883,10 @@ mod tests {
             v.extend(extra.iter().map(|x| x.to_string()));
             v
         };
-        let (ret, out) = main_mem(&args(&[]));
+        let (ret, out) = text(main_mem(&args(&[])));
         assert_eq!(ret, 0);
         assert!(out.starts_with("@HD\t"));
-        let (ret_missing, out_missing) = main_mem(&args(&["-k"]));
+        let (ret_missing, out_missing) = text(main_mem(&args(&["-k"])));
         assert_eq!(ret_missing, 0);
         let body = |sam: &str| {
             sam.lines()
@@ -2963,11 +2998,11 @@ mod tests {
         );
         assert_eq!(opt.flag & MB_F_NO_ALN, 0);
 
-        let (ret, out) = main_map(&["map".into(), "-x".into(), "bad\0hidden".into()]);
+        let (ret, out) = text(main_map(&["map", "-x", "bad\0hidden"]));
         assert_eq!(ret, 1);
         assert_eq!(out, "[ERROR] unknown preset 'bad'\n");
 
-        let (ret, out) = main_map(&["map".into(), "--definitely-not\0hidden".into()]);
+        let (ret, out) = text(main_map(&["map", "--definitely-not\0hidden"]));
         assert_eq!(ret, 1);
         assert_eq!(out, "[ERROR] unknown option in \"--definitely-not\"\n");
     }
@@ -2975,7 +3010,7 @@ mod tests {
     #[test]
     fn unknown_option_reports_the_original_argument() {
         for option in ["-fqP", "-fPq", "--m"] {
-            let (ret, out) = main_map(&["map".into(), "ref".into(), option.into(), "reads".into()]);
+            let (ret, out) = text(main_map(&["map", "ref", option, "reads"]));
             assert_eq!(ret, 1);
             assert_eq!(out, format!("[ERROR] unknown option in \"{option}\"\n"));
         }
@@ -3012,7 +3047,7 @@ mod tests {
             )
             .unwrap();
         let path = fq.to_string_lossy().into_owned();
-        let (ret, out) = mb_map_file(&opt, &idx, 1, &[path.as_str()], None, None);
+        let (ret, out) = text(mb_map_file(&opt, &idx, 1, &[path.as_str()], None, None));
         assert_eq!(ret, 0);
         assert!(out.contains("r0\t"));
         assert!(out.contains("\tchrM\t"));
@@ -3039,7 +3074,7 @@ mod tests {
             )
             .unwrap();
         let path = fq.to_string_lossy().into_owned() + "\0hidden";
-        let (ret, out) = mb_map_file(&opt, &idx, 1, &[path.as_str()], None, None);
+        let (ret, out) = text(mb_map_file(&opt, &idx, 1, &[path.as_str()], None, None));
         assert_eq!(ret, 0);
         assert!(out.contains("r0\t"));
         assert!(out.contains("\tchrM\t"));
@@ -3076,8 +3111,8 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             path,
         ];
-        let (base_ret, base_out) = main_map(&base_args);
-        let (dash_ret, dash_out) = main_map(&dash_args);
+        let (base_ret, base_out) = text(main_map(&base_args));
+        let (dash_ret, dash_out) = text(main_map(&dash_args));
         assert_eq!(base_ret, 0);
         assert_eq!(dash_ret, 0);
         assert_eq!(dash_out, base_out);
@@ -3115,8 +3150,8 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             path,
         ];
-        let (base_ret, base_out) = main_map(&base_args);
-        let (dash_ret, dash_out) = main_map(&dash_args);
+        let (base_ret, base_out) = text(main_map(&base_args));
+        let (dash_ret, dash_out) = text(main_map(&dash_args));
         assert_eq!(base_ret, 0);
         assert_eq!(dash_ret, 0);
         assert_eq!(dash_out, base_out);
@@ -3147,7 +3182,7 @@ mod tests {
             fq.to_string_lossy().into_owned(),
         ];
         let mut written = Vec::new();
-        let (ret, returned) = main_map_write(&args, &mut written);
+        let (ret, returned) = text(main_map_write(&args, &mut written));
         assert_eq!(ret, 0);
         assert!(returned.is_empty());
         assert!(String::from_utf8_lossy(&written).contains("r0\t"));
@@ -3174,7 +3209,7 @@ mod tests {
             )
             .unwrap();
         let path = fq.to_string_lossy().into_owned();
-        let (ret, out) = mb_map_file(&opt, &idx, 1, &[path.as_str()], None, None);
+        let (ret, out) = text(mb_map_file(&opt, &idx, 1, &[path.as_str()], None, None));
         assert_eq!(ret, 0);
         assert!(out.contains("r0\t"));
         assert!(out.contains("r1\t"));
@@ -3203,10 +3238,49 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             fq.to_string_lossy().into_owned(),
         ];
-        let (ret, out) = main_map(&args);
+        let (ret, out) = text(main_map(&args));
         assert_eq!(ret, 0);
         assert!(out.contains("r0\t"));
         assert!(out.contains("\tchrM\t"));
         let _ = std::fs::remove_file(fq);
+    }
+
+    #[test]
+    fn main_map_returns_non_utf8_names_and_arguments_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "minibwa_rs_main_map_raw_bytes_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reads = dir.join("reads.fa");
+        std::fs::write(
+            &reads,
+            b">r\xe9\nGATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT\n",
+        )
+        .unwrap();
+        let args: Vec<Vec<u8>> = vec![
+            b"map".to_vec(),
+            b"-R".to_vec(),
+            b"@RG\\tID:g\xe9".to_vec(),
+            b"minibwa/chrM-human".to_vec(),
+            reads.to_str().unwrap().as_bytes().to_vec(),
+        ];
+        let (ret, out) = main_map(&args);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ret, 0);
+        for needle in [&b"@RG\tID:g\xe9\n"[..], b"\nr\xe9\t0\tchrM\t", b"RG:Z:g\xe9"] {
+            assert!(
+                out.windows(needle.len()).any(|w| w == needle),
+                "missing {:?}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+
+        let (ret, out) = main_map(&[&b"map"[..], b"-x", b"bad\xff"]);
+        assert_eq!(ret, 1);
+        assert_eq!(out, b"[ERROR] unknown preset 'bad\xff'\n");
+        let (ret, out) = main_map(&[&b"map"[..], b"ref\xfe", b"reads"]);
+        assert_eq!(ret, 1);
+        assert_eq!(out, b"ERROR: failed to load index 'ref\xfe'\n");
     }
 }
