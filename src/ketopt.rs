@@ -128,6 +128,49 @@ pub fn ketopt<A: KoArg>(
     ostr: &str,
     longopts: Option<&[ko_longopt_t]>,
 ) -> i32 {
+    let opt = ketopt_impl(s, argc, argv, permute, ostr, longopts);
+    if opt == -1 {
+        record_permuted_argv(argv);
+    }
+    opt
+}
+
+thread_local! {
+    /// `None` when not capturing; `Some(None)` while capturing with nothing
+    /// recorded yet; `Some(Some(argv))` once a parse has finished.
+    static PERMUTED_ARGV: std::cell::RefCell<Option<Option<Vec<Vec<u8>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_permuted_argv<A: KoArg>(argv: &[A]) {
+    PERMUTED_ARGV.with(|slot| {
+        if let Some(recorded) = slot.borrow_mut().as_mut() {
+            *recorded = Some(argv.iter().map(|a| a.ko_bytes().to_vec()).collect());
+        }
+    });
+}
+
+/// Run `f` and return, with its result, the argument vector as permuted by the
+/// last `ketopt` parse that ran to completion on this thread inside `f`.
+///
+/// C's `ketopt` permutes the caller's `argv` in place, so `main()` prints the
+/// permuted order in its `[M::main] CMD:` line. Rust commands parse a copy;
+/// this recovers the order C would print.
+pub(crate) fn capture_permuted_argv<R>(f: impl FnOnce() -> R) -> (R, Option<Vec<Vec<u8>>>) {
+    let previous = PERMUTED_ARGV.with(|slot| slot.borrow_mut().replace(None));
+    let result = f();
+    let recorded = PERMUTED_ARGV.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), previous));
+    (result, recorded.flatten())
+}
+
+fn ketopt_impl<A: KoArg>(
+    s: &mut ketopt_t<A>,
+    argc: i32,
+    argv: &mut [A],
+    permute: i32,
+    ostr: &str,
+    longopts: Option<&[ko_longopt_t]>,
+) -> i32 {
     let mut opt: i32;
     if permute != 0 {
         while s.i < argc {
