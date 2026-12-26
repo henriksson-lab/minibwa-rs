@@ -8,6 +8,15 @@ use crate::kommon::{km_sprintf_lite, kom_sprintf_arg, kstring_t};
 use crate::pe::mb_hit_t;
 
 /// Original C static function `alloc_tmp` from `minibwa/cs.c:7`.
+/// Whether a query and a reference base (2-bit codes, 4 = ambiguous) match.
+/// Upstream compares the codes directly, so an `N` against an `N` was printed as
+/// a match in cs/ds/MD while NM, `--eqx` and the score count it as a mismatch
+/// (UPSTREAM_BUGS A12). `samtools calmd` and bwa-mem treat it as a mismatch too.
+#[inline]
+fn bases_match(q: u8, t: u8) -> bool {
+    q == t && q < 4
+}
+
 pub fn alloc_tmp(km: (), r: &mb_hit_t) -> usize {
     let mut min_tmp_len = 31usize;
     let Some(p) = &r.p else {
@@ -125,7 +134,7 @@ pub fn mb_write_cs_ds(
         if op == MB_CIGAR_MATCH || op == MB_CIGAR_EQ_MATCH || op == MB_CIGAR_X_MISMATCH {
             let mut l_tmp = 0i32;
             for j in 0..len {
-                if qseq[q_off + j] != tseq[t_off + j] {
+                if !bases_match(qseq[q_off + j], tseq[t_off + j]) {
                     if l_tmp > 0 {
                         km_sprintf_lite(km, s, ":%d", &[kom_sprintf_arg::d(l_tmp)]);
                         l_tmp = 0;
@@ -248,7 +257,7 @@ pub fn mb_write_MD(km: (), s: &mut kstring_t, tseq: &[u8], qseq: &[u8], r: &mb_h
         );
         if op == MB_CIGAR_MATCH || op == MB_CIGAR_EQ_MATCH || op == MB_CIGAR_X_MISMATCH {
             for j in 0..len {
-                if qseq[q_off + j] != tseq[t_off + j] {
+                if !bases_match(qseq[q_off + j], tseq[t_off + j]) {
                     km_sprintf_lite(
                         km,
                         s,
@@ -325,6 +334,26 @@ mod tests {
         let mut md = kstring_t::default();
         mb_write_MD((), &mut md, &t, &q, &hit);
         assert_eq!(String::from_utf8_lossy(&md.s[..md.l]), "MD:Z:5");
+    }
+
+    #[test]
+    fn ambiguous_bases_are_mismatches_in_cs_and_md() {
+        let hit = mb_hit_t {
+            qs: 0,
+            qe: 4,
+            ts: 0,
+            te: 4,
+            p: Some(mb_extra_t::default().with_cigar(&[4 << 4 | MB_CIGAR_MATCH])),
+            ..Default::default()
+        };
+        let q = [0, 4, 4, 3];
+        let t = [0, 4, 1, 3];
+        let mut s = kstring_t::default();
+        mb_write_cs_ds((), &mut s, &t, &q, &hit, 0);
+        assert_eq!(String::from_utf8_lossy(&s.s[..s.l]), "cs:Z::1*nn*cn:1");
+        let mut md = kstring_t::default();
+        mb_write_MD((), &mut md, &t, &q, &hit);
+        assert_eq!(String::from_utf8_lossy(&md.s[..md.l]), "MD:Z:1N0C1");
     }
 
     #[test]

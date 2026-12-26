@@ -1,7 +1,7 @@
 #![allow(unused_variables, dead_code, non_snake_case)]
 
 use crate::bwt::{
-    mb_bwt_gen_sa, mb_bwt_init_from_raw, mb_bwt_load, mb_bwt_load_raw, mb_bwt_t, try_mb_bwt_save,
+    try_mb_bwt_gen_sa, mb_bwt_init_from_raw, mb_bwt_load, mb_bwt_load_raw, mb_bwt_t, try_mb_bwt_save,
 };
 use crate::bwtgen::mb_bwtgen;
 use crate::ketopt::{ketopt, ketopt_t, ko_longopt_t};
@@ -883,7 +883,8 @@ pub fn main_gensa<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
                 mb_bwt_load(c_bytes_path(input))
             }
             .ok_or_else(|| index_input_error(input))?;
-            mb_bwt_gen_sa(&mut bwt, shift);
+            try_mb_bwt_gen_sa(&mut bwt, shift)
+                .map_err(|e| index_message(&[b"'", input, format!("': {e}").as_bytes()]))?;
             try_mb_bwt_save(c_bytes_path(output), &bwt)
                 .map_err(|error| index_output_error(output, error))
         })(),
@@ -994,7 +995,8 @@ pub fn main_index<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
                 }
                 let mut bwt = mb_bwt_load_raw(c_bytes_path(&fn_bwt))
                     .ok_or_else(|| index_input_error(&fn_bwt))?;
-                mb_bwt_gen_sa(&mut bwt, shift);
+                try_mb_bwt_gen_sa(&mut bwt, shift)
+                    .map_err(|e| index_message(&[b"'", &fn_bwt, format!("': {e}").as_bytes()]))?;
                 try_mb_bwt_save(c_bytes_path(&fn_bwt), &bwt)
                     .map_err(|error| index_output_error(&fn_bwt, error))?;
                 drop(bwt);
@@ -1002,7 +1004,9 @@ pub fn main_index<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
                     build_low_memory_bwt(&fn_l2b, &fn_meth_bwt, &l2b, block_size, true)?;
                     let mut bwt = mb_bwt_load_raw(c_bytes_path(&fn_meth_bwt))
                         .ok_or_else(|| index_input_error(&fn_meth_bwt))?;
-                    mb_bwt_gen_sa(&mut bwt, shift);
+                    try_mb_bwt_gen_sa(&mut bwt, shift).map_err(|e| {
+                        index_message(&[b"'", &fn_meth_bwt, format!("': {e}").as_bytes()])
+                    })?;
                     try_mb_bwt_save(c_bytes_path(&fn_meth_bwt), &bwt)
                         .map_err(|error| index_output_error(&fn_meth_bwt, error))?;
                 }

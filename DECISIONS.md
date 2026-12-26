@@ -10,7 +10,10 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
 ## Round 1 (2026-12-26)
 
 - **D1**: A malformed FASTQ record (quality length ≠ sequence length) is a hard
-  error: exit 1, and the batch being read is lost. *Alternative:* resynchronize
+  error: exit 1, and the batch being read is lost. Until round 6 this held only
+  with `validateinput`; the default build stopped reading, dropped every later
+  record and exited 0. It now applies in every build. A record missing its `+`
+  line is still read as kseq reads it unless `validateinput` is on. *Alternative:* resynchronize
   like upstream (warn, skip ahead to the next `@`/`>`, keep going). *Why:*
   upstream resynchronization can produce made-up records from quality lines
   (UPSTREAM_BUGS A6), and in paired mode it can put the two files out of step
@@ -176,6 +179,31 @@ Round 3:
 - **Known caveat (same as C)**: with `--mmap`, the index file is mapped
   `MAP_SHARED`; if another process truncates or rewrites it while mapped, the
   process can crash with SIGBUS. Not fixable without copying the index.
+
+Round 6:
+
+- **D38**: A query `N` aligned to a reference `N` (any ambiguous code) is a
+  mismatch in cs/ds/MD, matching NM, `--eqx`, the score and `samtools calmd`
+  (UPSTREAM_BUGS A12). Output differs from upstream only where a read has an
+  ambiguous base over an ambiguous reference base.
+- **D39**: Mate-rescue candidates are sorted with the same unstable radix sort
+  as C (`radix_sort_mb128x`); before, a stable sort could order ties on
+  `dp_max<<32|hash` differently when there were more than 64 candidates.
+- **D40**: `gensa`/`index -l` check, in O(1), that the inverse-Psi walk ends at
+  `primary`, and fail otherwise. A damaged raw BWT (whose counts are recomputed
+  from the body, so they look consistent) used to produce an `.mbw` with unset
+  SA samples and exit 0; upstream does the same and later hangs.
+  `mb_bwt_gen_sa` keeps upstream's signature; `try_mb_bwt_gen_sa` reports the
+  error.
+- **D41**: A `-H` file that can't be opened or read (missing, unreadable,
+  corrupt or truncated gzip) is an error with exit 1. Upstream ignores it and
+  exits 0, or inserts a partial header (UPSTREAM_BUGS B15).
+- **Parity caveat**: Apple clang's default `-ffp-contract=on` fuses `a*b+c` in
+  `mb_log2`, map-algo.c, pe.c and align.c on arm64. That shifts long-read
+  `ms:i` (and through it MAPQ) by 1 for rare gap combinations. Rust gives what a
+  build without fused multiply-add gives (GCC `-std=c99`, x86-64 without FMA,
+  or clang `-ffp-contract=off`). Build the parity reference with
+  `-ffp-contract=off` to avoid false differences. No Rust change.
 
 Not verified in round 1: big-endian and 32-bit x86 (type-checked only),
 creating non-UTF-8 file names (macOS refuses them), and release-build

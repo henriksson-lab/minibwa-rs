@@ -1303,30 +1303,27 @@ fn run_map_pipeline_with_source(
 }
 
 fn mb_insert_hdr(str_: &[u8]) -> Vec<u8> {
+    try_mb_insert_hdr(str_).unwrap_or_default()
+}
+
+/// [`mb_insert_hdr`] that reports a header file that can't be opened or read
+/// (upstream silently ignores it and exits 0; UPSTREAM_BUGS B15).
+fn try_mb_insert_hdr(str_: &[u8]) -> io::Result<Vec<u8>> {
     let str_ = c_bytes(str_);
     if str_.first() == Some(&b'@') && str_.len() > 4 {
         let mut out = mb_escape(str_);
         out.push(b'\n');
-        return out;
+        return Ok(out);
     }
     if str_.first() == Some(&b'@') {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    let Ok(fp) = fs::File::open(crate::kommon::c_bytes_path(str_)) else {
-        return Vec::new();
-    };
-    let Ok(mut reader) = open_maybe_gzip(fp, DEFAULT_INPUT_BUFFER) else {
-        return Vec::new();
-    };
+    let fp = fs::File::open(crate::kommon::c_bytes_path(str_))?;
+    let mut reader = open_maybe_gzip(fp, DEFAULT_INPUT_BUFFER)?;
     let mut out = Vec::new();
     let mut line = Vec::new();
-    while reader
-        .read_until(b'\n', &mut line)
-        .ok()
-        .filter(|&n| n > 0)
-        .is_some()
-    {
+    while reader.read_until(b'\n', &mut line)? > 0 {
         // ks_getuntil(KS_SEP_LINE) drops the newline and then at most one CR.
         if line.last() == Some(&b'\n') {
             line.pop();
@@ -1341,7 +1338,7 @@ fn mb_insert_hdr(str_: &[u8]) -> Vec<u8> {
         }
         line.clear();
     }
-    out
+    Ok(out)
 }
 
 /// Original C static function `usage` from `minibwa/map-main.c:296`.
@@ -1791,7 +1788,19 @@ fn main_map_impl(
         } else if c == 'R' as i32 {
             rg_line = Some(arg_bytes.to_vec());
         } else if c == 'H' as i32 {
-            hdr_ins = mb_insert_hdr(arg_bytes);
+            hdr_ins = match try_mb_insert_hdr(arg_bytes) {
+                Ok(hdr) => hdr,
+                Err(error) => {
+                    return (
+                        1,
+                        format!(
+                            "ERROR: failed to read header file '{}': {error}\n",
+                            String::from_utf8_lossy(c_bytes(arg_bytes))
+                        )
+                        .into_bytes(),
+                    )
+                }
+            };
         } else if c == 'I' as i32 {
             if let Err(error) = set_ins_size(&mut mo, arg) {
                 return (1, format!("ERROR: {error}\n").into_bytes());
@@ -2131,7 +2140,19 @@ fn main_mem_impl(
         } else if c == 'R' as i32 {
             rg_line = Some(arg_bytes.to_vec());
         } else if c == 'H' as i32 {
-            hdr_ins = mb_insert_hdr(arg_bytes);
+            hdr_ins = match try_mb_insert_hdr(arg_bytes) {
+                Ok(hdr) => hdr,
+                Err(error) => {
+                    return (
+                        1,
+                        format!(
+                            "ERROR: failed to read header file '{}': {error}\n",
+                            String::from_utf8_lossy(c_bytes(arg_bytes))
+                        )
+                        .into_bytes(),
+                    )
+                }
+            };
         } else if c == 'o' as i32 {
             fn_out = Some(arg_bytes.to_vec());
         } else if c == '5' as i32 {

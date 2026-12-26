@@ -385,9 +385,11 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
                 }
             }
         }
+        // A truncated or wrong-length quality is always an error (DECISIONS D1):
+        // without one, every later record would be dropped with exit 0.
         if !plus_complete || (validate && !saw_quality) {
             fp.parse_error = true;
-            if validate {
+            if FALLIBLE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -400,7 +402,7 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
         }
         if qual.len() != seq.len() {
             fp.parse_error = true;
-            if validate {
+            if FALLIBLE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(

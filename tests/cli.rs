@@ -1326,7 +1326,7 @@ fn cli_map_warns_like_original_for_empty_sequence_name() {
 }
 
 #[test]
-fn cli_map_warns_like_original_for_truncated_fastq_quality() {
+fn cli_map_rejects_truncated_fastq_quality() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -1340,6 +1340,12 @@ fn cli_map_warns_like_original_for_truncated_fastq_quality() {
     std::fs::write(&first, b"@bad\nACGTACGT\n+\nFFFF\n").unwrap();
     std::fs::write(&next, b"@good\nACGT\n+\nFFFF\n@bad\nACGTACGT\n+\nFFFF\n").unwrap();
     std::fs::write(&overlong, b"@bad\nACGT\n+\nFFFFFF\n").unwrap();
+    let middle = dir.join("middle.fq");
+    std::fs::write(
+        &middle,
+        b"@r1\nACGTACGT\n+\nIIIIIIII\n@bad\nACGTACGT\n+\nIIII\n@r3\nACGTACGT\n+\nIIIIIIII\n",
+    )
+    .unwrap();
 
     for (reads, chunk_size, warning) in [
         (
@@ -1357,6 +1363,11 @@ fn cli_map_warns_like_original_for_truncated_fastq_quality() {
             "1k,1k",
             "[WARNING]\u{1b}[1;31m failed to parse the first FASTA/FASTQ record. Continue anyway.\u{1b}[0m",
         ),
+        (
+            &middle,
+            "1k,1k",
+            "[WARNING]\u{1b}[1;31m failed to parse the FASTA/FASTQ record next to 'r1'. Continue anyway.\u{1b}[0m",
+        ),
     ] {
         let reads_s = reads.to_string_lossy().into_owned();
         let args = [
@@ -1372,20 +1383,14 @@ fn cli_map_warns_like_original_for_truncated_fastq_quality() {
         ];
         let rust = Command::new(rust_bin).args(args).output().unwrap();
         let original = Command::new(original_bin).args(args).output().unwrap();
-        if cfg!(feature = "validateinput") {
-            assert_eq!(rust.status.code(), Some(1));
-            let stderr = String::from_utf8_lossy(&rust.stderr);
-            assert!(stderr.contains("FASTQ record 'bad'"), "{stderr}");
-            assert!(stderr.contains("quality bytes"), "{stderr}");
-            continue;
-        }
-        assert_eq!(rust.status.code(), Some(0));
+        // Upstream warns, resynchronizes and exits 0; Rust fails (DECISIONS D1)
+        // in every build, so later records are never silently dropped.
+        assert_eq!(rust.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&rust.stderr);
+        assert!(stderr.contains("FASTQ record 'bad'"), "{stderr}");
+        assert!(stderr.contains("quality bytes"), "{stderr}");
         assert_eq!(original.status.code(), Some(0));
-        assert_eq!(rust.stdout, original.stdout);
-
-        let rust_stderr = String::from_utf8(rust.stderr).unwrap();
         let original_stderr = String::from_utf8(original.stderr).unwrap();
-        assert!(rust_stderr.contains(warning));
         assert!(original_stderr.contains(warning));
     }
 
@@ -4204,4 +4209,18 @@ fn cli_degenerate_two_piece_gap_scores_like_single_affine() {
     assert_eq!(single, ("22M1I26M5D21M4I76M".to_string(), "AS:i:244".to_string()));
     assert_eq!(run(&["-O", "12,23", "-E", "1,2"]), single);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_map_rejects_unreadable_header_file() {
+    // Upstream ignores a missing -H file and exits 0 (UPSTREAM_BUGS B15).
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let reads = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/minibwa/test/chrM-read_1.fa.gz"
+    );
+    assert_cli_error(
+        &["map", "-H", "/nonexistent/minibwa-rs-hdr.sam", index, reads],
+        "failed to read header file",
+    );
 }

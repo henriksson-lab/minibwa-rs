@@ -1070,6 +1070,15 @@ pub fn bwt_invPsi(bwt: &mb_bwt_t, k: u64) -> u64 {
 ///
 /// Original C global function `mb_bwt_gen_sa` from `minibwa/bwt.c:469`.
 pub fn mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) {
+    let _ = try_mb_bwt_gen_sa(bwt, sa_bit);
+}
+
+/// [`mb_bwt_gen_sa`] that also checks the inverse-Psi walk ends at `primary`, as
+/// it does for every valid BWT. A corrupt BWT (e.g. a damaged raw file, whose
+/// counts are recomputed from the body and so look consistent) has several
+/// cycles; the walk then leaves SA samples unset and the saved index would be
+/// unusable. The check is O(1).
+pub fn try_mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) -> io::Result<()> {
     assert!(!bwt.data.is_empty());
     drop(std::mem::take(&mut bwt.sa));
     bwt.sa_bit = sa_bit;
@@ -1090,6 +1099,13 @@ pub fn mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) {
         bwt.sa[(isa >> bwt.sa_bit) as usize] = sa;
     }
     bwt.sa[0] = u64::MAX;
+    if isa != bwt.primary {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupt BWT: the inverse-Psi walk does not end at the primary row",
+        ));
+    }
+    Ok(())
 }
 
 /// A valid BWT reaches a sampled row in at most `seq_len` inverse-Psi steps.

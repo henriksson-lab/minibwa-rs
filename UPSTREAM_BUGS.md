@@ -229,6 +229,18 @@ $ASAN map $IDX rev_ff.fa                       ->  format.c:152: index -1 out of
 
 ---
 
+### A12. A query `N` aligned to a reference `N` is a match in cs/ds/MD but a mismatch in NM (Reproduced)
+
+`cs.c` (`mb_write_cs_ds`, `mb_write_MD`) compares the 2-bit codes directly, so code 4 against code
+4 counts as a match. NM, `--eqx` (`X`) and the score (ambiguity penalty) all count it as a
+mismatch, so the tags contradict each other. Reference: 150 random bases + `NNNNNN` + 150 random
+bases; query = ref[56:156] (94 bases followed by `NNNNNN`):
+```
+100M  NM:i:6  AS:i:182  MD:Z:100      cs:Z::100     (--eqx: 94=6X)
+```
+`samtools calmd` and bwa-mem treat N against N as a mismatch.
+**Rust:** fixed; prints `MD:Z:94N0N0N0N0N0N0` and `cs:Z::94*nn*nn*nn*nn*nn*nn` (DECISIONS D38).
+
 ## B. Crashes, memory errors and wrong exit status
 
 ### B1. `bwt_invPsi(primary)` reads one word past the BWT buffer (Reproduced, ASan)
@@ -390,6 +402,15 @@ early when `n == 0` fixes it.
 **Rust:** fixed.
 
 ---
+
+### B15. Unreadable inputs that exit 0 or crash (Reproduced)
+
+- `map -H <missing, unreadable or corrupt gzip file>` is silently ignored, exit 0
+  (`map-main.c:305` `mb_insert_hdr`); a truncated gzip `-H` file inserts only part of the header.
+- A directory given as the read or reference file: `map`, `fastmap` and `index` exit 0 with no
+  message; `getref <dir>` aborts on an assert (exit 134); `bench <dir>.mbw` segfaults (exit 139).
+
+**Rust:** all are errors with exit 1 (DECISIONS D41).
 
 ## C. Found by reading the code, not reproduced
 

@@ -1523,7 +1523,13 @@ pub fn mb_matesw(
             }
         }
     }
-    a.sort_by_key(|&(x, _)| x);
+    // Same (unstable) radix sort as C, so ties on dp_max<<32|hash keep C's order.
+    let mut sorted: Vec<crate::lchain::mb128_t> = a
+        .iter()
+        .map(|&(x, y)| crate::lchain::mb128_t { x, y })
+        .collect();
+    crate::lchain::radix_sort_mb128x(&mut sorted);
+    let a: Vec<(u64, u64)> = sorted.into_iter().map(|p| (p.x, p.y)).collect();
     let mut qs = [
         [
             Vec::<u8>::with_capacity(qlen[0] as usize),
