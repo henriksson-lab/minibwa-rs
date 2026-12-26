@@ -1088,18 +1088,21 @@ pub fn try_mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) -> io::Result<()> {
     let mut isa = 0u64;
     let mut sa = bwt.seq_len;
     let mask = (1u64 << sa_bit) - 1;
-    for _ in 0..bwt.seq_len {
+    let mut short_cycle = false;
+    for step in 0..bwt.seq_len {
         if (isa & mask) == 0 {
             bwt.sa[(isa >> bwt.sa_bit) as usize] = sa;
         }
         sa = sa.wrapping_sub(1);
         isa = bwt_invPsi(bwt, isa);
+        // A valid walk reaches `primary` only after the last step.
+        short_cycle |= isa == bwt.primary && step + 1 < bwt.seq_len;
     }
     if (isa & mask) == 0 {
         bwt.sa[(isa >> bwt.sa_bit) as usize] = sa;
     }
     bwt.sa[0] = u64::MAX;
-    if isa != bwt.primary {
+    if isa != bwt.primary || short_cycle {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "corrupt BWT: the inverse-Psi walk does not end at the primary row",

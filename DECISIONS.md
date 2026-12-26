@@ -194,7 +194,13 @@ Round 6:
   from the body, so they look consistent) used to produce an `.mbw` with unset
   SA samples and exit 0; upstream does the same and later hangs.
   `mb_bwt_gen_sa` keeps upstream's signature; `try_mb_bwt_gen_sa` reports the
-  error.
+  error. Round 7 added rejecting a walk that reaches `primary` before its last
+  step (a crafted short cycle, e.g. raw `AAA` with primary 1), at one compare
+  per step.
+- **Left as upstream (round 7)**: the ds repeat-context brackets compare raw
+  codes, so N next to N still counts as a repeat (`+[nn]`). It's cosmetic and
+  C does the same. The `api_test_ex_*` examples stop with exit 0 on a malformed
+  FASTQ, as C's examples do.
 - **D41**: A `-H` file that can't be opened or read (missing, unreadable,
   corrupt or truncated gzip) is an error with exit 1. Upstream ignores it and
   exits 0, or inserts a partial header (UPSTREAM_BUGS B15).

@@ -407,6 +407,9 @@ early when `n == 0` fixes it.
 
 - `map -H <missing, unreadable or corrupt gzip file>` is silently ignored, exit 0
   (`map-main.c:305` `mb_insert_hdr`); a truncated gzip `-H` file inserts only part of the header.
+- `map -H <directory>` crashes with SIGBUS (exit 139): `gzread` returns -1 and kstream uses it
+  as a buffer length (ASan: `BUS ... _platform_memchr <- ks_getuntil2 <- mb_insert_hdr
+  map-main.c:321`). Repro: `minibwa map -H . chrM-human q.fa`.
 - A directory given as the read or reference file: `map`, `fastmap` and `index` exit 0 with no
   message; `getref <dir>` aborts on an assert (exit 134); `bench <dir>.mbw` segfaults (exit 139).
 
