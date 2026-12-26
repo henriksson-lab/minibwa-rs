@@ -461,7 +461,12 @@ pub fn mb_update_extra(
                     valid_bases &= cq <= 4 && ct <= 4;
                     if ct > 3 || cq > 3 {
                         n_ambi += 1;
-                    } else if ct != cq && score < 0 {
+                    } else if ct != cq && score < mat[usize::from(ct) * 6] {
+                        // Upstream counts a mismatch only if `score < 0`, so
+                        // `-B 0` reports NM:i:0 (UPSTREAM_BUGS.md A8). Compare
+                        // with the match score instead: still excludes the
+                        // methylation conversions that score as matches, and is
+                        // identical for any positive mismatch penalty.
                         n_diff += 1;
                     }
                     s += f64::from(score);
@@ -2181,6 +2186,44 @@ mod tests {
                 1 << 4 | MB_CIGAR_X_MISMATCH,
             ]
         );
+    }
+
+    #[test]
+    fn update_extra_counts_mismatches_with_zero_penalty_but_not_meth_conversions() {
+        let run = |mat: &[i8]| {
+            let mut hit = mb_hit_t {
+                qe: 4,
+                te: 4,
+                p: Some(mb_extra_t::default().with_cigar(&[4 << 4 | MB_CIGAR_MATCH])),
+                ..Default::default()
+            };
+            // q: A C G T vs t: A T G T (C->T at position 1)
+            mb_update_extra((), &mut hit, &[0, 1, 2, 3], &[0, 3, 2, 3], mat, 6, 1, 0, 0);
+            (hit.blen, hit.mlen)
+        };
+        let mut mat = [0i8; 25];
+        let gen = |mat: &mut [i8; 25], b: i8| {
+            for i in 0..5 {
+                for j in 0..5 {
+                    mat[i * 5 + j] = if i == 4 || j == 4 {
+                        -1
+                    } else if i == j {
+                        2
+                    } else {
+                        -b
+                    };
+                }
+            }
+        };
+        gen(&mut mat, 4);
+        assert_eq!(run(&mat), (4, 3));
+        // `-B 0`: upstream counts no mismatch, giving NM:i:0 (UPSTREAM_BUGS.md A8).
+        gen(&mut mat, 0);
+        assert_eq!(run(&mat), (4, 3));
+        // A methylation matrix scores t=T/q=C as a match: not an edit.
+        gen(&mut mat, 4);
+        mat[3 * 5 + 1] = 2;
+        assert_eq!(run(&mat), (4, 4));
     }
 
     #[test]

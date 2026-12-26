@@ -150,7 +150,13 @@ unsafe impl Sync for SeBatchScratch {}
 
 impl SeBatchScratch {
     unsafe fn with(self, tid: usize, f: impl FnOnce(&mut mb_tbuf_t)) {
-        debug_assert!(tid < self.len);
+        // Checked in release too: this guards the unsafe pointer offset below
+        // and runs once per task, so the cost is negligible.
+        assert!(
+            tid < self.len,
+            "worker id {tid} out of range for {} scratch buffers",
+            self.len
+        );
         // SAFETY: Each logical worker exclusively uses the scratch buffer
         // at its ID, and the scoped tasks finish before scratch is released.
         unsafe { f(&mut *self.tbuf.add(tid)) }
@@ -984,7 +990,17 @@ fn map_file_with_pool(
         if name != "-" {
             match fs::File::create(name) {
                 Ok(fp) => Some(BufWriter::with_capacity(1 << 20, fp)),
-                Err(_) => return (-1, String::new()),
+                // Upstream fails silently and exits 0 (UPSTREAM_BUGS.md B5).
+                Err(error) => {
+                    let reason = error
+                        .raw_os_error()
+                        .map(c_strerror)
+                        .unwrap_or_else(|| error.to_string());
+                    return (
+                        -1,
+                        format!("ERROR: failed to open file '{name}' for writing: {reason}\n"),
+                    );
+                }
             }
         } else {
             None
@@ -1462,6 +1478,11 @@ fn set_ins_size(opt: &mut mb_opt_t, arg: &str) {
     if opt.pe_lo < 1 {
         opt.pe_lo = 1;
     }
+    // Upstream accepts std 0, which makes every pair score NaN and leaves no
+    // proper pairs (UPSTREAM_BUGS.md A5). Floor it after parsing.
+    if opt.pe_std < 1 {
+        opt.pe_std = 1;
+    }
     opt.flag |= MB_F_PE_PREDEF;
 }
 
@@ -1856,7 +1877,10 @@ fn main_map_impl(
         output_writer,
         diag,
     );
-    if status < 0 && !body.is_empty() {
+    // Upstream ignores mb_map_file's status, so an unopenable read or output
+    // file exits 0 (UPSTREAM_BUGS.md B5). Errors already reported through
+    // `diag` come back with an empty body.
+    if status < 0 {
         return (1, body);
     }
     (
@@ -2092,7 +2116,10 @@ fn main_mem_impl(
         output_writer,
         diag,
     );
-    if status < 0 && !body.is_empty() {
+    // Upstream ignores mb_map_file's status, so an unopenable read or output
+    // file exits 0 (UPSTREAM_BUGS.md B5). Errors already reported through
+    // `diag` come back with an empty body.
+    if status < 0 {
         return (1, body);
     }
     (

@@ -3,6 +3,30 @@ use std::process::{Command, Stdio};
 
 use minibwa_rs::cli::run_with_writers;
 
+/// Upstream omits the trailing match count when MD:Z ends in a mismatch or
+/// deletion (UPSTREAM_BUGS.md A7); minibwa-rs always prints it. Append the
+/// missing `0` to upstream output so the rest can be compared byte for byte.
+fn fix_upstream_md(out: &[u8]) -> Vec<u8> {
+    let mut fixed = Vec::with_capacity(out.len() + 64);
+    for line in out.split_inclusive(|&c| c == b'\n') {
+        let (body, nl) = match line.strip_suffix(b"\n") {
+            Some(body) => (body, &b"\n"[..]),
+            None => (line, &b""[..]),
+        };
+        let mut fields = Vec::new();
+        for field in body.split(|&c| c == b'\t') {
+            let mut field = field.to_vec();
+            if field.starts_with(b"MD:Z:") && field.last().is_some_and(|c| !c.is_ascii_digit()) {
+                field.push(b'0');
+            }
+            fields.push(field);
+        }
+        fixed.extend(fields.join(&b'\t'));
+        fixed.extend(nl);
+    }
+    fixed
+}
+
 fn assert_cli_error(args: &[&str], diagnostic: &str) {
     let result = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
         .args(args)
@@ -1397,7 +1421,11 @@ fn cli_mem_alias_stdout_matches_original_on_real_index_single_read() {
             Some(0),
             "original status for {args:?}"
         );
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
+        assert_eq!(
+            rust.stdout,
+            fix_upstream_md(&original.stdout),
+            "stdout for {args:?}"
+        );
     }
 }
 
@@ -1422,7 +1450,11 @@ fn cli_mem_alias_paired_stdout_matches_original_on_real_index_reads() {
             Some(0),
             "original status for {args:?}"
         );
-        assert_eq!(rust.stdout, original.stdout, "stdout for {args:?}");
+        assert_eq!(
+            rust.stdout,
+            fix_upstream_md(&original.stdout),
+            "stdout for {args:?}"
+        );
     }
 }
 
@@ -1479,7 +1511,7 @@ fn cli_map_output_file_matches_original_on_real_index_single_read() {
 }
 
 #[test]
-fn cli_map_output_file_open_failure_matches_original() {
+fn cli_map_output_file_open_failure_exits_1_unlike_original() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -1503,7 +1535,8 @@ fn cli_map_output_file_open_failure_matches_original() {
         args.extend(["-t", "1", "-K", "1k,1k", "-o", &out_s, &index, &reads_s]);
         let rust = Command::new(rust_bin).args(&args).output().unwrap();
         let original = Command::new(original_bin).args(&args).output().unwrap();
-        assert_eq!(rust.status.code(), Some(0), "rust status for {args:?}");
+        // Upstream exits 0 silently (UPSTREAM_BUGS.md B5).
+        assert_eq!(rust.status.code(), Some(1), "rust status for {args:?}");
         assert_eq!(
             original.status.code(),
             Some(0),
@@ -1589,7 +1622,7 @@ fn cli_map_sam_tag_modes_match_original_on_real_index_single_read() {
         let original = Command::new(original_bin).args(&args).output().unwrap();
         assert_eq!(rust.status.code(), Some(0));
         assert_eq!(original.status.code(), Some(0));
-        assert_eq!(rust.stdout, original.stdout);
+        assert_eq!(rust.stdout, fix_upstream_md(&original.stdout));
     }
 }
 
@@ -1958,7 +1991,8 @@ fn cli_map_missing_query_file_diagnostic_matches_original() {
     let args = ["map", "-f", "--chain-only", &index, &missing];
     let rust = Command::new(rust_bin).args(args).output().unwrap();
     let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.code(), Some(0));
+    // Upstream prints the error but exits 0 (UPSTREAM_BUGS.md B5).
+    assert_eq!(rust.status.code(), Some(1));
     assert_eq!(original.status.code(), Some(0));
     assert_eq!(rust.stdout, original.stdout);
 
@@ -1967,7 +2001,6 @@ fn cli_map_missing_query_file_diagnostic_matches_original() {
     let original_stderr = String::from_utf8(original.stderr).unwrap();
     assert!(rust_stderr.contains(&expected));
     assert!(original_stderr.contains(&expected));
-    assert!(rust_stderr.contains("[M::main] Version: 0.7-r429-dirty\n"));
     assert!(original_stderr.contains("[M::main] Version: 0.7-r429-dirty\n"));
     assert!(!rust_stderr.contains("os error"));
     assert!(!original_stderr.contains("os error"));
@@ -2154,7 +2187,7 @@ fn cli_map_accepts_maximum_chaining_distance_and_alignment_band() {
 }
 
 #[test]
-fn cli_map_output_open_failure_footer_matches_original() {
+fn cli_map_output_open_failure_reports_error_and_exits_1() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -2168,13 +2201,17 @@ fn cli_map_output_open_failure_footer_matches_original() {
     let args = ["map", "-f", "--chain-only", "-o", &out, &index, &reads];
     let rust = Command::new(rust_bin).args(args).output().unwrap();
     let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.code(), Some(0));
+    // Upstream exits 0 without a message (UPSTREAM_BUGS.md B5).
+    assert_eq!(rust.status.code(), Some(1));
     assert_eq!(original.status.code(), Some(0));
     assert_eq!(rust.stdout, original.stdout);
 
     let rust_stderr = String::from_utf8(rust.stderr).unwrap();
     let original_stderr = String::from_utf8(original.stderr).unwrap();
-    assert!(rust_stderr.contains("[M::main] Version: 0.7-r429-dirty\n"));
+    assert!(
+        rust_stderr.contains(&format!("ERROR: failed to open file '{out}' for writing: ")),
+        "{rust_stderr}"
+    );
     assert!(original_stderr.contains("[M::main] Version: 0.7-r429-dirty\n"));
 }
 
@@ -3627,4 +3664,126 @@ fn cli_bench_reports_failed_value_writes() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("ERROR: "));
+}
+
+#[test]
+fn cli_map_and_mem_missing_read_file_exit_1() {
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let missing = std::env::temp_dir()
+        .join(format!("minibwa_rs_missing_reads_{}", std::process::id()))
+        .join("reads.fq");
+    let missing = missing.to_str().unwrap();
+    // Upstream prints the error but exits 0 (UPSTREAM_BUGS.md B5).
+    for cmd in ["map", "mem"] {
+        assert_cli_error(
+            &[cmd, index, missing],
+            &format!("ERROR: failed to open file '{missing}'"),
+        );
+    }
+}
+
+fn chrm_seq() -> Vec<u8> {
+    use std::io::Read;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/test/chrM-human.fa.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    text.lines()
+        .filter(|l| !l.starts_with('>'))
+        .flat_map(|l| l.trim().bytes())
+        .collect()
+}
+
+fn run_map(args: &[&str], reads: &str) -> String {
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let dir = std::env::temp_dir().join(format!(
+        "minibwa_rs_edge_{}_{}",
+        std::process::id(),
+        reads.len()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.fq", args.join("_").replace(['/', ','], "-")));
+    std::fs::write(&path, reads).unwrap();
+    let mut full = vec!["map"];
+    full.extend_from_slice(args);
+    full.extend([index, path.to_str().unwrap()]);
+    let out = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
+        .args(&full)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('@'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn cli_map_md_ends_with_number_and_nm_counts_mismatch_with_zero_penalty() {
+    let chrm = chrm_seq();
+    let mut read = chrm[1000..1100].to_vec();
+    read[99] = if read[99] == b'A' { b'C' } else { b'A' };
+    let reads = format!(">endmm\n{}\n", String::from_utf8(read).unwrap());
+    let base = chrm[1099] as char;
+    // Upstream: `MD:Z:99C` (A7) and, with -B 0, `NM:i:0` (A8).
+    for args in [vec!["-b", "MD"], vec!["-b", "MD", "-B", "0"]] {
+        let sam = run_map(&args, &reads);
+        let f = sam.split('\t').collect::<Vec<_>>();
+        assert_eq!(&f[2..6], &["chrM", "1001", "60", "100M"], "{args:?}: {sam}");
+        assert!(sam.contains("\tNM:i:1\t"), "{args:?}: {sam}");
+        assert!(
+            sam.ends_with(&format!("\tMD:Z:99{base}0")),
+            "{args:?}: {sam}"
+        );
+    }
+}
+
+#[test]
+fn cli_map_empty_read_prints_star_seq() {
+    // Upstream prints an empty SEQ field (UPSTREAM_BUGS.md A9).
+    assert_eq!(
+        run_map(&[], "@e\n\n+\n\n"),
+        "e\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*"
+    );
+    assert_eq!(run_map(&[], ">e\n\n"), "e\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*");
+}
+
+#[test]
+fn cli_map_zero_insert_std_scores_like_std_one() {
+    // Upstream gives NaN pair scores for std 0 (UPSTREAM_BUGS.md A5).
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa");
+    let index = format!("{dir}/chrM-human");
+    let r1 = format!("{dir}/test/chrM-read_1.fa.gz");
+    let r2 = format!("{dir}/test/chrM-read_2.fa.gz");
+    let run = |ins: &str| {
+        let out = Command::new(rust_bin)
+            .args(["map", "-I", ins, &index, &r1, &r2])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("@PG"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let zero = run("400,0,1200,1");
+    assert_eq!(zero, run("400,1,1200,1"));
+    let proper = zero
+        .iter()
+        .filter(|l| !l.starts_with('@'))
+        .filter(|l| l.split('\t').nth(1).unwrap().parse::<u32>().unwrap() & 2 != 0)
+        .count();
+    assert!(proper > 0);
 }

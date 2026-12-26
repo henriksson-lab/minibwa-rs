@@ -284,9 +284,10 @@ pub fn mb_write_MD(km: (), s: &mut kstring_t, tseq: &[u8], qseq: &[u8], r: &mb_h
             t_off += len;
         }
     }
-    if l_MD > 0 {
-        km_sprintf_lite(km, s, "%d", &[kom_sprintf_arg::d(l_MD)]);
-    }
+    // Upstream prints the final count only `if (l_MD > 0)`, so an alignment
+    // ending in a mismatch or deletion gives e.g. `MD:Z:99C`. The SAM spec
+    // requires MD to end with a number (UPSTREAM_BUGS.md A7).
+    km_sprintf_lite(km, s, "%d", &[kom_sprintf_arg::d(l_MD)]);
     assert_eq!(t_off as i64, r.te - r.ts);
     assert_eq!(q_off as i32, r.qe - r.qs);
 }
@@ -324,6 +325,43 @@ mod tests {
         let mut md = kstring_t::default();
         mb_write_MD((), &mut md, &t, &q, &hit);
         assert_eq!(String::from_utf8_lossy(&md.s[..md.l]), "MD:Z:5");
+    }
+
+    #[test]
+    fn md_always_ends_with_a_number() {
+        let hit = mb_hit_t {
+            qs: 0,
+            qe: 4,
+            ts: 0,
+            te: 5,
+            p: Some(mb_extra_t::default().with_cigar(&[
+                2 << 4 | MB_CIGAR_MATCH,
+                1 << 4 | MB_CIGAR_DEL,
+                2 << 4 | MB_CIGAR_MATCH,
+            ])),
+            ..Default::default()
+        };
+        // Trailing mismatch: upstream prints `MD:Z:2^T1C`.
+        let t = [0, 1, 3, 2, 1];
+        let q = [0, 1, 2, 0];
+        let mut md = kstring_t::default();
+        mb_write_MD((), &mut md, &t, &q, &hit);
+        assert_eq!(String::from_utf8_lossy(&md.s[..md.l]), "MD:Z:2^T1C0");
+
+        // Trailing deletion.
+        let hit = mb_hit_t {
+            qs: 0,
+            qe: 2,
+            ts: 0,
+            te: 3,
+            p: Some(
+                mb_extra_t::default().with_cigar(&[2 << 4 | MB_CIGAR_MATCH, 1 << 4 | MB_CIGAR_DEL]),
+            ),
+            ..Default::default()
+        };
+        let mut md = kstring_t::default();
+        mb_write_MD((), &mut md, &[0, 1, 2], &[0, 1], &hit);
+        assert_eq!(String::from_utf8_lossy(&md.s[..md.l]), "MD:Z:2^G0");
     }
 
     #[test]
