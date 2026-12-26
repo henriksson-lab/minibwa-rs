@@ -15,7 +15,7 @@ use crate::map_algo::{
     MB_PARENT_TMP_PRI, MB_PARENT_UNSET,
 };
 use crate::mbpriv::{
-    mb_cstr_prefix, mb_is_sr_mode, mb_log2, mb_seq_rev, KOM_DBG_FLAG, MB_DBG_ALN_SEQ, MB_DBG_AN_POS,
+    mb_cstr_bytes, mb_is_sr_mode, mb_log2, mb_seq_rev, KOM_DBG_FLAG, MB_DBG_ALN_SEQ, MB_DBG_AN_POS,
 };
 use crate::options::mb_opt_t;
 use crate::pe::mb_hit_t;
@@ -448,6 +448,7 @@ pub fn mb_update_extra(
     {
         let p = r.p.as_mut().unwrap();
         let mut total_n_ambi = 0u32;
+        let mut n_mis0 = 0u32;
         for &cg in p.cigar() {
             let op = cg & 0xf;
             let len = (cg >> 4) as usize;
@@ -461,13 +462,15 @@ pub fn mb_update_extra(
                     valid_bases &= cq <= 4 && ct <= 4;
                     if ct > 3 || cq > 3 {
                         n_ambi += 1;
+                    } else if ct != cq && score < 0 {
+                        n_diff += 1;
                     } else if ct != cq && score < mat[usize::from(ct) * 6] {
                         // Upstream counts a mismatch only if `score < 0`, so
-                        // `-B 0` reports NM:i:0 (UPSTREAM_BUGS.md A8). Compare
-                        // with the match score instead: still excludes the
-                        // methylation conversions that score as matches, and is
-                        // identical for any positive mismatch penalty.
-                        n_diff += 1;
+                        // `-B 0` reports NM:i:0 (UPSTREAM_BUGS.md A8). `mlen`
+                        // keeps upstream's count (it also feeds md:i, identity
+                        // and PAF); these are added to NM only. Methylation
+                        // conversions that score as matches are not counted.
+                        n_mis0 += 1;
                     }
                     s += f64::from(score);
                     if s < 0.0 {
@@ -518,6 +521,7 @@ pub fn mb_update_extra(
             }
         }
         p.add_n_ambi(total_n_ambi);
+        p.header_mut().n_mis0 = n_mis0;
         p.header_mut().dp_max0 = (max + 0.499) as i32;
         p.header_mut().dp_max = p.dp_max0;
     }
@@ -1171,15 +1175,8 @@ pub fn mb_align1(
                 let prev = &a[(r.as_ + i - 1) as usize];
                 (cur.qpos - prev.qpos) - (cur.tpos - prev.tpos) as i32
             };
-            eprintln!(
-                "AF\t{}\t{}\t{}\t{}\t{}\t{}",
-                r.as_,
-                mb_cstr_prefix(&mi.l2b.ctg[tid as usize].name),
-                cur.tpos,
-                cur.qpos,
-                gap,
-                cur.len
-            );
+            let line = mb_an_pos_line(r.as_, &mi.l2b.ctg[tid as usize].name, cur, gap);
+            let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), &line);
         }
     }
 
@@ -1348,6 +1345,19 @@ pub fn mb_align1(
                 qe1 = qs;
                 continue;
             }
+            if (qe == qs) != (te == ts) && (te - ts).max(i64::from(qe - qs)) <= MB_MAX_CIGAR_LEN {
+                // Pure insertion or deletion between adjacent anchors (d1 is
+                // 0 here). The kernels return no CIGAR for an empty sequence;
+                // upstream then adds KSW_NEG_INF to the score and the CIGAR
+                // no longer covers [ts,te) x [qs,qe), tripping the assert in
+                // mb_update_extra. Emit the gap the kernel would have. (A gap
+                // too long for one CIGAR op goes to the kernel, which refuses
+                // it; that is then handled like a Z-drop below.)
+                mb_append_gap_op(r, opt, qe - qs, te - ts);
+                ts = te;
+                qs = qe;
+                continue;
+            }
             l2b_getseq(&mi.l2b, tid, ts, te, &mut tseq[..(te - ts) as usize]);
             let qseq = &qseq0[rev as usize][qs as usize..qe as usize];
             mb_align_pair(
@@ -1403,7 +1413,16 @@ pub fn mb_align1(
             if ez.n_cigar > 0 {
                 mb_append_cigar(r, ez.n_cigar as u32, &ez.cigar);
             }
-            if ez.zdropped != 0 {
+            // A kernel that refused to align (no CIGAR, score KSW_NEG_INF;
+            // UPSTREAM_BUGS D1, normally excluded by option validation) is
+            // handled like a Z-drop at the start of the gap.
+            let refused = ez.n_cigar == 0 && ez.zdropped == 0;
+            if ez.zdropped != 0 || refused {
+                if refused {
+                    ez.max = 0;
+                    ez.max_q = -1;
+                    ez.max_t = -1;
+                }
                 if r.p.is_none() {
                     r.p = Some(
                         crate::pe::mb_extra_t {
@@ -1424,7 +1443,8 @@ pub fn mb_align1(
                     j -= 1;
                 }
                 dropped = 1;
-                r.p.as_mut().unwrap().header_mut().dp_score += ez.max as i32;
+                let p = r.p.as_mut().unwrap().header_mut();
+                p.dp_score = p.dp_score.saturating_add(ez.max as i32);
                 te1 = ts + ez.max_t as i64 + 1;
                 qe1 = qs + ez.max_q + 1;
                 let mut blen = 0;
@@ -1437,7 +1457,8 @@ pub fn mb_align1(
                 }
                 break;
             } else if let Some(p) = r.p.as_mut() {
-                p.header_mut().dp_score += ez.score;
+                let p = p.header_mut();
+                p.dp_score = p.dp_score.saturating_add(ez.score);
             }
             if d1 > 0 {
                 let cigar0 = (d1 as u32) << 4 | MB_CIGAR_MATCH;
@@ -1522,6 +1543,36 @@ pub fn mb_align1(
         );
     }
     let _ = n_a;
+}
+
+/// The `AF` line of `--dbg-an-pos` output. The contig name is written as raw
+/// bytes up to a NUL, like upstream's `%s` (not converted lossily).
+fn mb_an_pos_line(as_: i32, name: &[u8], a: &mb_anchor_t, gap: i32) -> Vec<u8> {
+    let mut line = format!("AF\t{as_}\t").into_bytes();
+    line.extend_from_slice(mb_cstr_bytes(name));
+    line.extend_from_slice(format!("\t{}\t{}\t{}\t{}\n", a.tpos, a.qpos, gap, a.len).as_bytes());
+    line
+}
+
+const MB_MAX_CIGAR_LEN: i64 = (u32::MAX >> 4) as i64;
+
+/// Appends the insertion (`ql > 0`, `tl == 0`) or deletion (`ql == 0`,
+/// `tl > 0`) that ksw would report for a gap with one empty side, and charges
+/// its dual-affine cost to `dp_score`.
+fn mb_append_gap_op(r: &mut mb_hit_t, opt: &mb_opt_t, ql: i32, tl: i64) {
+    let (op, len) = if ql == 0 {
+        (MB_CIGAR_DEL, tl)
+    } else {
+        (MB_CIGAR_INS, i64::from(ql))
+    };
+    let cost = (i64::from(opt.q) + len * i64::from(opt.e))
+        .min(i64::from(opt.q2) + len * i64::from(opt.e2))
+        .min(i64::from(i32::MAX)) as i32;
+    mb_append_cigar(r, 1, &[(len as u32) << 4 | op]);
+    if let Some(p) = r.p.as_mut() {
+        let p = p.header_mut();
+        p.dp_score = p.dp_score.saturating_sub(cost);
+    }
 }
 
 /// Original C static function `mb_align1_inv` from `minibwa/align.c:756`.
@@ -1645,7 +1696,9 @@ pub fn mb_align1_inv(
         opt.q as i8,
         opt.e as i8,
         opt.flag,
-        mb_is_sr_mode(opt, qlen),
+        // Upstream passes the short-read flag here (UPSTREAM_BUGS U3);
+        // mb_align1 and minimap2 pass "not short-read mode".
+        (mb_is_sr_mode(opt, qlen) == 0) as i32,
     );
     1
 }
@@ -2212,7 +2265,7 @@ mod tests {
             };
             // q: A C G T vs t: A T G T (C->T at position 1)
             mb_update_extra((), &mut hit, &[0, 1, 2, 3], &[0, 3, 2, 3], mat, 6, 1, 0, 0);
-            (hit.blen, hit.mlen)
+            (hit.blen, hit.mlen, hit.p.as_ref().unwrap().n_mis0)
         };
         let mut mat = [0i8; 25];
         let gen = |mat: &mut [i8; 25], b: i8| {
@@ -2229,14 +2282,16 @@ mod tests {
             }
         };
         gen(&mut mat, 4);
-        assert_eq!(run(&mat), (4, 3));
-        // `-B 0`: upstream counts no mismatch, giving NM:i:0 (UPSTREAM_BUGS.md A8).
+        assert_eq!(run(&mat), (4, 3, 0));
+        // `-B 0`: upstream counts no mismatch, giving NM:i:0 (UPSTREAM_BUGS.md
+        // A8). mlen keeps upstream's value (it feeds md:i, identity and PAF);
+        // the mismatch is recorded separately for NM.
         gen(&mut mat, 0);
-        assert_eq!(run(&mat), (4, 3));
+        assert_eq!(run(&mat), (4, 4, 1));
         // A methylation matrix scores t=T/q=C as a match: not an edit.
         gen(&mut mat, 4);
         mat[3 * 5 + 1] = 2;
-        assert_eq!(run(&mat), (4, 4));
+        assert_eq!(run(&mat), (4, 4, 0));
     }
 
     #[test]
@@ -2755,5 +2810,202 @@ mod tests {
             assert_eq!(qlen as i32, r.qe - r.qs, "end2={end2}");
             assert!(r.qs <= 22 && r.qe >= 30, "end2={end2}: {}..{}", r.qs, r.qe);
         }
+    }
+
+    fn test_index(seq: &[u8]) -> mb_idx_t {
+        let mut pac = vec![0u64; seq.len().div_ceil(32)];
+        for (i, &c) in seq.iter().enumerate() {
+            pac[i >> 5] |= u64::from(c & 3) << ((i & 31) << 1);
+        }
+        mb_idx_t {
+            is_meth: 0,
+            l2b: l2b_t {
+                tot_len: seq.len() as u64,
+                n_ctg: 1,
+                ctg: vec![l2b_ctg_t {
+                    name: b"ctg".to_vec(),
+                    len: seq.len() as u64,
+                    off: 0,
+                    ..Default::default()
+                }],
+                pac: pac.into(),
+                ..Default::default()
+            },
+            bwt: mb_bwt_init(),
+        }
+    }
+
+    fn test_random_seq(len: usize, mut state: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8 & 3
+            })
+            .collect()
+    }
+
+    /// minimap2 and mb_align1 pass "not short-read mode" as log_gap;
+    /// upstream mb_align1_inv passed the short-read flag instead
+    /// (UPSTREAM_BUGS U3), so long reads got linear gap costs in ms:i.
+    #[test]
+    fn align1_inv_uses_log_gap_costs_for_long_reads() {
+        let tseq_all = test_random_seq(400, 7);
+        let mi = test_index(&tseq_all);
+        let mut inv: Vec<u8> = tseq_all[100..300].iter().rev().map(|&c| 3 - c).collect();
+        inv.drain(100..103); // a 3-base deletion inside the inverted segment
+        let mut query = tseq_all[..100].to_vec();
+        query.extend_from_slice(&inv);
+        query.extend_from_slice(&tseq_all[300..]);
+        let qlen = query.len() as i32;
+        let mut fwd = query.clone();
+        let mut rc: Vec<u8> = query.iter().rev().map(|&c| 3 - c).collect();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        opt.max_gap = 5000;
+        assert!(qlen > opt.max_sr_len && mb_is_sr_mode(&opt, qlen) == 0);
+        let mut r1 = mb_hit_t {
+            id: 0,
+            parent: 0,
+            ts: 0,
+            te: 100,
+            qs: 0,
+            qe: 100,
+            ..Default::default()
+        };
+        r1.set_split(1);
+        let mut r2 = mb_hit_t {
+            id: 1,
+            parent: 1,
+            ts: 300,
+            te: 400,
+            qs: qlen - 100,
+            qe: qlen,
+            ..Default::default()
+        };
+        r2.set_split(2);
+        let mut r_inv = mb_hit_t::default();
+        let mut ez = ksw_extz_t::default();
+        let mut tseq = Vec::new();
+        let mat = [0i8; 25];
+        let mut qseq0: [&mut [u8]; 2] = [&mut fwd, &mut rc];
+        let ret = mb_align1_inv(
+            (),
+            &opt,
+            &mi,
+            qlen,
+            &mut qseq0,
+            l2b_meth_t::L2B_METH_NONE,
+            &r1,
+            &r2,
+            &mut r_inv,
+            &mut ez,
+            &mut tseq,
+            &mat,
+        );
+        assert_eq!(ret, 1);
+        let p = r_inv.p.as_ref().unwrap();
+        let cigar = p.cigar();
+        let n_match: i32 = cigar
+            .iter()
+            .filter(|&&c| c & 0xf == MB_CIGAR_MATCH)
+            .map(|&c| (c >> 4) as i32)
+            .sum();
+        assert!(
+            cigar.iter().any(|&c| c == (3 << 4 | MB_CIGAR_DEL)),
+            "{cigar:?}"
+        );
+        // log gap: 12 + 2*log2(1+3) = 16; linear would be 12 + 2 = 14.
+        assert_eq!(p.dp_max0, n_match * opt.a - 16);
+    }
+
+    fn align_two_anchor_chain(
+        opt: &mb_opt_t,
+        tseq_all: &[u8],
+        query: &[u8],
+        anchors: [(i32, i64); 2],
+        len: i32,
+    ) -> mb_hit_t {
+        let mi = test_index(tseq_all);
+        let mut regs = vec![mb_hit_t {
+            as_: 0,
+            cnt: 2,
+            score: 2 * len,
+            score0: 2 * len,
+            mlen: 2 * len,
+            blen: 2 * len,
+            ..Default::default()
+        }];
+        let mut a: Vec<mb_anchor_t> = anchors
+            .iter()
+            .map(|&(qpos, tpos)| mb_anchor_t {
+                sid: 0,
+                len,
+                qpos,
+                tpos,
+                ..Default::default()
+            })
+            .collect();
+        let mut n_regs = 1;
+        mb_align_skeleton(
+            (),
+            opt,
+            &mi,
+            query.len() as i32,
+            query,
+            l2b_meth_t::L2B_METH_NONE,
+            &mut n_regs,
+            &mut regs,
+            &mut a,
+        );
+        assert_eq!(n_regs, 1);
+        regs.swap_remove(0)
+    }
+
+    /// Adjacent anchors separated only by a deletion: the gap-filling window
+    /// has an empty query side. The kernel returns no CIGAR for it; upstream
+    /// then adds KSW_NEG_INF to AS and trips an assert in mb_update_extra.
+    #[test]
+    fn align1_fills_a_pure_deletion_between_adjacent_anchors() {
+        let tseq_all = test_random_seq(120, 11);
+        // query = t[0..60) + t[64..120): 4-base deletion at 60
+        let mut query = tseq_all[..60].to_vec();
+        query.extend_from_slice(&tseq_all[64..]);
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        assert_eq!(crate::options::mb_opt_preset(&mut opt, "lr"), 0);
+        opt.min_chain_score = 1;
+        opt.min_dp_max = 1;
+        // Both anchors end at q=60; the second ends 4 bases later on the
+        // target, so the gap between their trimmed ends is a pure deletion.
+        // (Long-read mode: short-read mode keeps only one anchor here.)
+        // Before the fix the empty-query kernel call was handled as a Z-drop
+        // and the read was split into two hits.
+        let r = align_two_anchor_chain(&opt, &tseq_all, &query, [(59, 59), (59, 63)], 20);
+        let p = r.p.as_ref().expect("hit must be aligned");
+        assert_eq!((r.qs, r.qe, r.ts, r.te), (0, 116, 0, 120));
+        assert!(
+            p.dp_score > 0,
+            "AS must not include KSW_NEG_INF: {}",
+            p.dp_score
+        );
+        assert!(
+            p.cigar().iter().any(|&c| c & 0xf == MB_CIGAR_DEL),
+            "{:?}",
+            p.cigar()
+        );
+    }
+
+    #[test]
+    fn an_pos_debug_line_keeps_raw_contig_name_bytes() {
+        let a = mb_anchor_t {
+            tpos: 7,
+            qpos: 3,
+            len: 19,
+            ..Default::default()
+        };
+        assert_eq!(
+            mb_an_pos_line(2, b"chr\xff\xfe\0hidden", &a, -1),
+            b"AF\t2\tchr\xff\xfe\t7\t3\t-1\t19\n".to_vec()
+        );
     }
 }

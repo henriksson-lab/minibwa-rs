@@ -1,47 +1,18 @@
-use std::process::Command;
-
 use crate::ksw2::{
     ksw_apply_zdrop, ksw_backtrack, ksw_extz_t, ksw_gen_nt4_mat, ksw_reset_extz, KSW_NEG_INF,
 };
 
 #[test]
-#[ignore = "strict original-C ksw helper verifier; requires gcc and original C headers"]
+#[ignore = "strict original-C ksw helper verifier; requires a C compiler and the original C sources in ./minibwa"]
 fn ksw_helpers_original_c_conformance_harness() {
-    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exe = std::env::temp_dir().join(format!(
-        "minibwa_ksw_helpers_conformance_{}_{}",
-        std::process::id(),
-        option_env!("CARGO_PKG_VERSION").unwrap_or("dev")
-    ));
-    let output = Command::new("gcc")
-        .current_dir(&manifest)
-        .args([
-            "-std=c99",
-            "-O2",
-            "-I",
-            "minibwa",
-            "tools/ksw_helpers_conformance.c",
-            "-o",
-        ])
-        .arg(&exe)
-        .output()
-        .expect("failed to execute gcc for original ksw helper harness");
-    assert!(
-        output.status.success(),
-        "gcc failed for original ksw helper harness\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = Command::new(&exe)
-        .output()
-        .expect("failed to run original ksw helper harness");
-    assert!(
-        output.status.success(),
-        "original ksw helper harness failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("harness output is not UTF-8");
+    let Some(stdout) = crate::ksw_original_c_conformance::run_original_c_harness(
+        "ksw_helpers",
+        &["tools/ksw_helpers_conformance.c"],
+        &[],
+        false,
+    ) else {
+        return;
+    };
     let mut total = 0usize;
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
         total += 1;

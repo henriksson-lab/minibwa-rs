@@ -331,5 +331,34 @@ int main(void)
         ksw_conf_run_case("d", id++, qlen, query, tlen, target, q, e, q2, e2, w, zdrop,
                           end_bonus, flag);
     }
+    /* Gap penalties around the 8-bit limits (UPSTREAM_BUGS D2): extz2 is exact
+     * up to a + 2(q+e) <= 127 and extd2 up to (q+e)+(q2+e2) <= 128. Values
+     * past them are rejected by `map`, but the kernels must still agree
+     * byte-for-byte (e.g. how int8 x1/v1 are widened in extz2). */
+    for (i = 0; i < 400; ++i) {
+        int qlen = 20 + (int)(ksw_conf_rand(&state) % 100u);
+        int tlen = qlen - 3 + (int)(ksw_conf_rand(&state) % 7u);
+        int mat_id = i % 3;
+        int a = mat_id == 2 ? 7 : mat_id == 1 ? 3 : 2;
+        int e = 1 + i % 3;
+        int q = (127 - a) / 2 - e - 2 + i % 5; /* a + 2(q+e) from 123 to 131 */
+        int e2 = 1;
+        int q2 = 128 - (q + e) - e2 - 2 + (i / 3) % 5; /* sum from 126 to 130 */
+        int w = bands[1 + ksw_conf_rand(&state) % 5u]; /* banded: st > 0 */
+        int zdrop = (int)(ksw_conf_rand(&state) % 200u) - 1;
+        int end_bonus = (int)(ksw_conf_rand(&state) % 9u);
+        int flag = flags[ksw_conf_rand(&state) % (sizeof(flags) / sizeof(flags[0]))];
+        if (i >= 48) q = 30 + (i - 48) % 90; /* far past the limits */
+        if (q2 > 127) q2 = 127;
+        if (q2 < 0) q2 = 0;
+        ksw_conf_fill(query, qlen, &state);
+        for (j = 0; j < tlen; ++j) /* similar sequences reach large v[] values */
+            target[j] = ksw_conf_rand(&state) % 3u == 0 || j >= qlen
+                            ? (uint8_t)(ksw_conf_rand(&state) % 4u) : query[j];
+        ksw_conf_run_case_mat("z", id++, mat_id, qlen, query, tlen, target, q, e, q, e, w,
+                              zdrop, end_bonus, flag);
+        ksw_conf_run_case_mat("d", id++, mat_id, qlen, query, tlen, target, q, e, q2, e2, w,
+                              zdrop, end_bonus, flag);
+    }
     return 0;
 }
