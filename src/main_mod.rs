@@ -425,7 +425,9 @@ mod tests {
         ];
         for (raw, primary, diagnostic) in [
             (&b""[..], 0, "empty BWT"),
-            (&[0u8, 1][..], 1, "no sampled suffix array"),
+            // BWT of "AC" ([C, $, A]); a genuine BWT, so it also passes the
+            // inverse-Psi check under `validateinput`.
+            (&[1u8, 0][..], 1, "no sampled suffix array"),
         ] {
             let bwt = crate::bwt::mb_bwt_init_from_raw(1, raw, raw.len() as u64, primary);
             assert_eq!(crate::bwt::mb_bwt_save(&path, &bwt), 0);

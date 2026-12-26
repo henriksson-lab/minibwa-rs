@@ -392,6 +392,8 @@ pub fn mb_bwt_rank1a(bwt: &mb_bwt_t, mut k: u64, cnt: &mut [u64; 4]) {
 #[inline(always)]
 pub fn mb_bwt_rank2a(bwt: &mb_bwt_t, k: u64, l: u64, cntk: &mut [u64; 4], cntl: &mut [u64; 4]) {
     // The shared scan advances from the first position to the second.
+    // Upstream does not swap and returns garbage for `k > l` within one block;
+    // this is why `bench -b 2a` checksums differ from upstream (DECISIONS D19).
     let (mut k, mut l, cntk, cntl) = if k > l {
         (l, k, cntl, cntk)
     } else {
@@ -1315,6 +1317,37 @@ fn valid_bwt_header(bwt: &mb_bwt_t) -> bool {
         && bwt.L2.windows(2).all(|pair| pair[0] <= pair[1])
 }
 
+/// Cheap O(1) consistency check between the header and the occurrence
+/// checkpoints: the trailing four words hold the per-base totals, which must
+/// equal the `L2` differences, and the first 128-nt block must be exactly what
+/// `mb_bwt_init_from_raw` writes for its bases (zero cumulative counts, and
+/// the 8-bit first-half counts). This rejects header corruption (e.g. a
+/// damaged `L2`) that would otherwise make backward-search intervals
+/// underflow. Corruption further into the body is only caught by the full
+/// `validate_bwt` (feature `validateinput`).
+fn valid_bwt_totals(bwt: &mb_bwt_t) -> bool {
+    let data = &bwt.data[..];
+    if data.len() as u64 != bwt.data_len || data.len() < 4 {
+        return false;
+    }
+    let totals = &data[data.len() - 4..];
+    if (0..4).any(|c| totals[c] != bwt.L2[c + 1] - bwt.L2[c]) {
+        return false;
+    }
+    if data.len() < 12 {
+        return true; // empty BWT: only the totals block exists
+    }
+    let n_bases = bwt.seq_len.min(128);
+    let mut first_half = [0u64; 4];
+    for i in 0..n_bases.min(64) {
+        first_half[((data[4 + (i / 32) as usize] >> ((i % 32) * 2)) & 3) as usize] += 1;
+    }
+    (0..4).all(|c| {
+        let half = if n_bases > 64 { first_half[c] } else { 0 };
+        data[c] == half << BWT_CNT_SHIFT
+    })
+}
+
 fn expected_sa_count(bwt: &mb_bwt_t) -> Option<u64> {
     if bwt.sa_bit == u32::MAX {
         Some(0)
@@ -1363,6 +1396,30 @@ fn validate_bwt(bwt: &mb_bwt_t) -> Option<()> {
         if first != u64::MAX || remaining.iter().any(|&value| value >= bwt.seq_len) {
             return None;
         }
+    }
+    // With the checkpoints verified, inverse Psi is in range. For a valid BWT
+    // it is a single cycle of length `seq_len + 1` through row 0 that ends at
+    // `primary` (the row of suffix 0), and it visits every sampled row with
+    // the suffix-array value `mb_bwt_gen_sa` stores there. A damaged
+    // `primary` or SA sample breaks this; without the check a damaged
+    // `primary` can make the SA lookup cycle (see `inv_psi_cycle_without_sample`).
+    let mask = (bwt.sa_bit < 64).then(|| (1u64 << bwt.sa_bit) - 1);
+    let mut isa = 0u64;
+    let mut sa = bwt.seq_len;
+    for _ in 0..bwt.seq_len {
+        sa -= 1;
+        isa = bwt_invPsi(bwt, isa);
+        if isa == 0 || isa > bwt.seq_len {
+            return None;
+        }
+        if let Some(mask) = mask {
+            if isa & mask == 0 && bwt.sa[(isa >> bwt.sa_bit) as usize] != sa {
+                return None;
+            }
+        }
+    }
+    if isa != bwt.primary {
+        return None;
     }
     Some(())
 }
@@ -1484,6 +1541,9 @@ pub fn mb_bwt_load<P: AsRef<Path>>(fn_: P) -> Option<mb_bwt_t> {
     if bwt.n_sa > 0 {
         bwt.sa = read_huge_u64_vec(&mut fp, bwt.n_sa, size_checked)?.into();
     }
+    if !valid_bwt_totals(&bwt) {
+        return None;
+    }
     #[cfg(feature = "validateinput")]
     validate_bwt(&bwt)?;
     Some(bwt)
@@ -1524,6 +1584,9 @@ pub fn mb_bwt_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<mb_bwt_t
         bwt.data = mapped_u64_slice(Arc::clone(&map), data_off, data_len)?;
         if bwt.n_sa > 0 {
             bwt.sa = mapped_u64_slice(map, sa_off, usize::try_from(bwt.n_sa).ok()?)?;
+        }
+        if !valid_bwt_totals(&bwt) {
+            return None;
         }
         #[cfg(feature = "validateinput")]
         validate_bwt(&bwt)?;
@@ -1821,6 +1884,91 @@ mod tests {
         assert!(mb_bwt_load(&path).is_some());
         for len in [48, 56, full.len() - 1] {
             std::fs::write(&path, &full[..len]).unwrap();
+            assert!(mb_bwt_load(&path).is_none());
+            assert!(mb_bwt_load_mmap(&path, 0).is_none());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A genuine BWT of a pseudo-random text of `n` bases, built by sorting
+    /// the suffixes of `text$` naively.
+    fn naive_bwt(n: usize) -> mb_bwt_t {
+        let text: Vec<u8> = (0..n as u32)
+            .map(|i| ((i * 7 + i / 5 + i * i / 3) & 3) as u8)
+            .collect();
+        let mut sa: Vec<usize> = (0..=n).collect();
+        sa.sort_by(|&a, &b| text[a..].cmp(&text[b..]));
+        let primary = sa.iter().position(|&x| x == 0).unwrap() as u64;
+        let raw: Vec<u8> = sa
+            .iter()
+            .filter(|&&x| x != 0)
+            .map(|&x| text[x - 1])
+            .collect();
+        mb_bwt_init_from_raw(1, &raw, n as u64, primary)
+    }
+
+    #[test]
+    fn load_rejects_header_inconsistent_with_checkpoint_totals() {
+        let path = std::env::temp_dir().join(format!(
+            "minibwa-rs-bad-mbw-totals-{}.mbw",
+            std::process::id()
+        ));
+        let mut bwt = naive_bwt(300);
+        mb_bwt_gen_sa(&mut bwt, 2);
+        assert_eq!(mb_bwt_save(&path, &bwt), 0);
+        let full = std::fs::read(&path).unwrap();
+        assert!(mb_bwt_load(&path).is_some());
+        assert!(mb_bwt_load_mmap(&path, 0).is_some());
+        let word = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+        // L2[1] (bytes 16..24) bumped while keeping L2 ordered: used to panic
+        // with an interval underflow in mb_bwt_cache.
+        let mut bad = full.clone();
+        let l2_1 = word(&bad, 16) + 1;
+        assert!(l2_1 <= word(&bad, 24));
+        bad[16..24].copy_from_slice(&l2_1.to_le_bytes());
+        // First-block half counts (top byte of data[1]) and cumulative counts.
+        let mut bad_half = full.clone();
+        bad_half[63] ^= 0x23;
+        let mut bad_cum = full.clone();
+        bad_cum[48] ^= 1;
+        // Trailing per-base totals (last data word before n_sa).
+        let mut bad_tot = full.clone();
+        let tot_off = 48 + 8 * (bwt.data_len as usize - 1);
+        bad_tot[tot_off] ^= 1;
+        for contents in [bad, bad_half, bad_cum, bad_tot] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(mb_bwt_load(&path).is_none());
+            assert!(mb_bwt_load_mmap(&path, 0).is_none());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(feature = "validateinput")]
+    #[test]
+    fn validateinput_rejects_wrong_primary_and_sa_samples() {
+        let path = std::env::temp_dir().join(format!(
+            "minibwa-rs-bad-mbw-primary-{}.mbw",
+            std::process::id()
+        ));
+        let mut bwt = naive_bwt(300);
+        mb_bwt_gen_sa(&mut bwt, 2);
+        assert_eq!(mb_bwt_save(&path, &bwt), 0);
+        let full = std::fs::read(&path).unwrap();
+        assert!(mb_bwt_load(&path).is_some());
+        let mut bad_primary = full.clone();
+        let primary = bwt.primary
+            + if bwt.primary < bwt.seq_len {
+                1
+            } else {
+                -1i64 as u64
+            };
+        bad_primary[8..16].copy_from_slice(&primary.to_le_bytes());
+        let mut bad_sa = full.clone();
+        let sa1 = 48 + 8 * bwt.data_len as usize + 8 + 8;
+        let v = u64::from_le_bytes(bad_sa[sa1..sa1 + 8].try_into().unwrap());
+        bad_sa[sa1..sa1 + 8].copy_from_slice(&((v + 1) % bwt.seq_len).to_le_bytes());
+        for contents in [bad_primary, bad_sa] {
+            std::fs::write(&path, contents).unwrap();
             assert!(mb_bwt_load(&path).is_none());
             assert!(mb_bwt_load_mmap(&path, 0).is_none());
         }

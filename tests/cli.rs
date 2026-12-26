@@ -2521,6 +2521,91 @@ fn cli_index_outputs_match_original_for_small_fasta() {
 }
 
 #[test]
+fn cli_index_thread_count_is_validated_and_clamped() {
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let dir = std::env::temp_dir().join(format!(
+        "minibwa_rs_cli_index_threads_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("in.fa");
+    std::fs::write(&fasta, b">ctg\nACGTACGTTTGACCAGTACGT\n").unwrap();
+    let fasta = fasta.to_string_lossy().into_owned();
+    for t in ["0", "-1"] {
+        let prefix = dir.join(format!("bad{t}")).to_string_lossy().into_owned();
+        let out = Command::new(rust_bin)
+            .args(["index", "-t", t, &fasta, &prefix])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "-t {t}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("thread count must be positive"), "{stderr}");
+    }
+    // A huge -t is clamped to the available parallelism; output is unchanged.
+    let mut outputs = Vec::new();
+    for t in ["1", "100000"] {
+        let prefix = dir.join(format!("t{t}")).to_string_lossy().into_owned();
+        let out = Command::new(rust_bin)
+            .args(["index", "-t", t, &fasta, &prefix])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let l2b = format!("{prefix}.l2b");
+        let gen = Command::new(rust_bin)
+            .args(["genbwt", "-t", t, &l2b, &format!("{prefix}.bwt")])
+            .output()
+            .unwrap();
+        assert_eq!(gen.status.code(), Some(0));
+        outputs.push((
+            std::fs::read(format!("{prefix}.mbw")).unwrap(),
+            std::fs::read(format!("{prefix}.bwt")).unwrap(),
+        ));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let gen = Command::new(rust_bin)
+        .args([
+            "genbwt",
+            "-t",
+            "-1",
+            &format!("{}/t1.l2b", dir.display()),
+            &format!("{}/x.bwt", dir.display()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gen.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_index_rejects_malformed_reference_fastq() {
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let dir =
+        std::env::temp_dir().join(format!("minibwa_rs_cli_index_badfq_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("in.fq");
+    let mut input = b"@c1\n".to_vec();
+    input.extend(std::iter::repeat_n(b"ACGTTGCA".as_slice(), 40).flatten());
+    input.extend_from_slice(b"\n+\n");
+    input.extend_from_slice(&[b'I'; 320]);
+    input.extend_from_slice(b"\n@c2\n\n+\n@@@\n>c3\nACGTACGTACGTAAAC\n");
+    std::fs::write(&fasta, input).unwrap();
+    let prefix = dir.join("out");
+    let out = Command::new(rust_bin)
+        .args(["index", &fasta.to_string_lossy(), &prefix.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("quality lengths differ"), "{stderr}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn cli_index_low_memory_outputs_match_original_for_small_fasta() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");

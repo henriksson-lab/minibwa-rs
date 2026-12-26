@@ -580,13 +580,19 @@ fn read_kseq_record<R: BufRead + ?Sized>(
                 if line.last() != Some(&b'\n') {
                     return malformed_reference_quality();
                 }
+                // Like kseq's do-while, read at least one quality line, even
+                // for an empty sequence, then keep going until the quality is
+                // long enough or input ends.
                 let mut qual = Vec::new();
-                while qual.len() < seq.len() {
+                loop {
                     line.clear();
                     if reader.read_until(b'\n', &mut line)? == 0 {
-                        return malformed_reference_quality();
+                        break;
                     }
                     append_kseq_line(&mut qual, &line);
+                    if qual.len() >= seq.len() {
+                        break;
+                    }
                 }
                 if qual.len() != seq.len() {
                     return malformed_reference_quality();
@@ -613,14 +619,14 @@ fn read_kseq_record<R: BufRead + ?Sized>(
     Ok(Some(KseqRecord { name, comment, seq }))
 }
 
+/// kseq_read returns -2 here and upstream `l2b_import` silently stops,
+/// writing an index without the remaining contigs and exiting 0. Treat it as
+/// a hard error instead, as for reads (DECISIONS D1).
 fn malformed_reference_quality() -> io::Result<Option<KseqRecord>> {
-    if cfg!(feature = "validateinput") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "reference FASTQ sequence and quality lengths differ",
-        ));
-    }
-    Ok(None)
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "reference FASTQ sequence and quality lengths differ",
+    ))
 }
 
 /// Import a reference from FASTA or FASTQ, preserving file and read errors.
@@ -1186,6 +1192,8 @@ mod tests {
     #[test]
     fn final_lone_cr_sequence_line_is_kept_like_kseq() {
         // ks_getuntil2 returns at EOF before its CR trim, so kseq keeps it.
+        // Upstream only does this when the input length is not a multiple of
+        // its 16 KiB buffer; we always do (UPSTREAM_BUGS D5, DECISIONS D17).
         let records = kseq_records(b">c1 x\nACGT\nAC\n\r");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].seq, b"ACGTAC\r");
@@ -1204,18 +1212,57 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(comments, [Some(&b"\r"[..]), Some(b"xy"), None]);
         assert_eq!(records[2].name, b"c3");
-        // A header character at EOF starts no record.
+        // A header character at EOF starts no record (upstream: unless the
+        // input length is a multiple of 16 KiB; UPSTREAM_BUGS D5).
         let records = kseq_records(b">c1\nACGT\n>");
         assert_eq!(records.len(), 1);
     }
 
-    #[cfg(not(feature = "validateinput"))]
+    fn first_kseq_error(input: &[u8]) -> (Vec<KseqRecord>, io::Error) {
+        let mut reader = input;
+        let mut last_char = None;
+        let mut records = Vec::new();
+        loop {
+            match read_kseq_record(&mut reader, &mut last_char) {
+                Ok(Some(rec)) => records.push(rec),
+                Ok(None) => panic!("expected a malformed-record error"),
+                Err(error) => return (records, error),
+            }
+        }
+    }
+
     #[test]
-    fn fastq_plus_line_without_newline_ends_import_like_kseq() {
-        // kseq_read returns -2 here even though the sequence is empty.
-        let records = kseq_records(b">c1\nACGT\n@r\n+");
+    fn fastq_plus_line_without_newline_is_an_error() {
+        // kseq_read returns -2 here even though the sequence is empty;
+        // upstream then silently stops the import.
+        let (records, error) = first_kseq_error(b">c1\nACGT\n@r\n+");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].name, b"c1");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn empty_fastq_sequence_still_reads_one_quality_line_like_kseq() {
+        // kseq reads at least one quality line, so "@@@" is c2's quality
+        // (length 3 != 0, -2) rather than the header of a made-up record.
+        let mut input = b"@c1\n".to_vec();
+        input.extend_from_slice(&[b'A'; 300]);
+        input.extend_from_slice(b"\n+\n");
+        input.extend_from_slice(&[b'I'; 300]);
+        input.extend_from_slice(b"\n@c2\n\n+\n@@@\n>c3\nACGT\n");
+        let (records, error) = first_kseq_error(&input);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, b"c1");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // An empty sequence with an empty quality line, or with no quality
+        // line at EOF, is a valid empty record.
+        let records = kseq_records(b"@c1\n\n+\n\n>c2\nAC\n");
+        assert_eq!(records.len(), 2);
+        assert!(records[0].seq.is_empty());
+        assert_eq!(records[1].name, b"c2");
+        let records = kseq_records(b">c0\nAC\n@c1\n\n+\n");
+        assert_eq!(records.len(), 2);
+        assert!(records[1].seq.is_empty());
     }
 
     #[test]

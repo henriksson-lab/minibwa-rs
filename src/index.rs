@@ -94,6 +94,20 @@ fn usage_bytes((ret, text): (i32, String)) -> (i32, Vec<u8>) {
     (ret, text.into_bytes())
 }
 
+/// Validates `-t`: a non-positive count is an error (as for `map -t`), and a
+/// count above the available parallelism is clamped to it. Upstream passes the
+/// value straight to OpenMP/libsais, so `-t -1` fails inside libsais and a
+/// huge `-t` spawns that many threads; the BWT does not depend on the thread
+/// count, so clamping changes nothing but resource use.
+fn index_thread_count(n_thread: i32) -> Result<i32, IndexError> {
+    if n_thread <= 0 {
+        return Err(index_message(&[b"thread count must be positive"]));
+    }
+    let max = std::thread::available_parallelism()
+        .map_or(1, |n| i32::try_from(n.get()).unwrap_or(i32::MAX));
+    Ok(n_thread.min(max))
+}
+
 fn sa_sample_shift(sa_bit: i32) -> io::Result<u32> {
     let shift = sa_bit as u32;
     if shift >= usize::BITS {
@@ -800,6 +814,7 @@ pub fn main_genbwt<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     index_command_result(
         "main_genbwt",
         (|| -> Result<(), IndexError> {
+            let n_thread = index_thread_count(n_thread)?;
             let l2b = l2b_load(c_bytes_path(input)).ok_or_else(|| index_input_error(input))?;
             let bwt = run_with_index_pool(n_thread, || {
                 mb_bwt_libsais(&l2b, sa_bit, both_strand, 0, n_thread)
@@ -946,6 +961,12 @@ pub fn main_index<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
         (|| -> Result<(), IndexError> {
             let input = c_arg(&args[o.ind as usize]);
             let shift = sa_sample_shift(sa_bit)?;
+            // `-t` only matters without `-l`; upstream ignores it otherwise.
+            let n_thread = if low_mem == 0 {
+                index_thread_count(n_thread)?
+            } else {
+                n_thread
+            };
             let mut l2b = import_reference(input, seed)?;
             if l2b.tot_len == 0 {
                 return Err(index_message(&[
