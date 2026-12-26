@@ -1619,7 +1619,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     #[should_panic(expected = "pre_len exceeds i32::MAX")]
     fn smem_batch_ref_rejects_wrapping_pre_len() {
         let raw: Vec<u8> = (0..257).map(|i| ((i * 7 + i / 3) & 3) as u8).collect();
