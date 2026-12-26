@@ -113,7 +113,7 @@ Logging the window shows, e.g., `pos5=1349 window=[0,16569)` for
 
 **Fix:** `if (te < 0) te = 0;` before the upper clamp (the existing
 `te - ts > len` test then skips the window).
-**Rust:** currently copies this bug (output identical to C).
+**Rust:** fixed (`te` clamped at 0, so the window is skipped).
 
 ### A4. `ksw_extd2_sse`: gap cost for `H[0]` uses `q+e` from before the swap (Reproduced)
 
@@ -135,7 +135,7 @@ after the fix, because other code uses `opt->q`/`opt->e` without the swap. You
 may want to normalize the order once in option parsing instead.)
 
 **Fix:** recompute `qe` after the swap.
-**Rust:** currently copies this bug.
+**Rust:** fixed (uses `qe` after the swap).
 
 ### A5. Insert-size standard deviation of 0 gives NaN pair scores and no proper pairs (Reproduced)
 
@@ -156,7 +156,7 @@ $MB map -I 400,1,1200,1 $IDX test/chrM-read_1.fa.gz test/chrM-read_2.fa.gz
 [500,500], so almost no pair qualifies anyway.)
 **Fix:** put a floor under `std` (e.g. `std = max(std, 1.0)`) in both
 `mb_pestat` and `-I` parsing.
-**Rust:** currently copies this bug.
+**Rust:** fixed (std has a floor of 1 in `pestat`, `-I` and pair scoring).
 
 ### A6. After a malformed FASTQ record, parsing resumes at an `@` inside a quality line and makes up a record (Reproduced)
 
@@ -185,14 +185,14 @@ SAM spec requires MD to start and end with a number.
 $MB map -b MD $IDX endmm.fa     ->   100M ... MD:Z:99C      (expected 99C0)
 ```
 **Fix:** always print the final count.
-**Rust:** currently copies this bug.
+**Rust:** fixed (always prints the final count).
 
 ### A8. `-B 0` reports `NM:i:0` for an alignment containing a mismatch (Reproduced)
 
 With mismatch penalty 0, the same read gives `NM:i:0 ... MD:Z:99C`. NM is the
 edit distance and should count the mismatch (`NM:i:1`) whatever the scoring.
 
-**Rust:** currently copies this bug.
+**Rust:** fixed (a mismatch is any substitution scoring below a match, so NM is unchanged for normal scoring).
 
 ### A9. Empty reads get an empty SEQ field (Reproduced)
 
@@ -200,7 +200,7 @@ A record with `l_seq == 0`, common after adapter trimming, is printed as
 `…\t0\t\t*`. SAM requires `*` for a missing SEQ.
 
 **Fix:** print `*` when `l_seq == 0`.
-**Rust:** currently copies this bug.
+**Rust:** fixed (`*`).
 
 ### A10. SAM POS/PNEXT are printed with `%d` from `int64_t` (Code)
 
@@ -210,7 +210,22 @@ type mismatch). In practice POS is truncated for contigs longer than 2^31 bp
 (some plant and amphibian chromosomes). PAF output uses `%ld` and is correct.
 
 **Fix:** use `%ld` with a `(long)` cast.
-**Rust:** truncates via `as i32` (copies the bug).
+**Rust:** fixed (positions are printed as 64-bit).
+
+### A11. A non-ASCII base on a reverse-strand read is printed wrong, reading outside a table (Reproduced, ASan)
+
+`format.c:152` in `sam_write_sq`: `int c = seq[...]` is negative for a byte ≥
+0x80 when `char` is signed, so the `c < 128` check passes and
+`kom_comp_table[c]` reads outside the table.
+
+```sh
+# reverse complement of chrM[5000:5100] with byte 40 set to 0xFF
+$MB map $IDX rev_ff.fa | cut -f10 | od -c      ->  ... A A 004 C ...   (0xFF printed as 0x04)
+$ASAN map $IDX rev_ff.fa                       ->  format.c:152: index -1 out of bounds for type 'uint8_t[256]'
+                                                   AddressSanitizer: global-buffer-overflow format.c:152 in sam_write_sq
+```
+**Fix:** `int c = (uint8_t)seq[...]`.
+**Rust:** fixed (the byte is printed unchanged, which is what the `c < 128` check intends).
 
 ---
 
@@ -288,7 +303,7 @@ $MB map $IDX /nonexistent.fq              ; echo $?   ->  0  (prints ERROR)
 ```
 `main_map`/`main_mem` ignore the return value of `mb_map_file`. This breaks
 pipelines and `set -e` scripts.
-**Rust:** currently copies this bug.
+**Rust:** fixed (prints an error and exits 1).
 
 ### B6. Bare `--kalloc` segfaults (Reproduced, ASan)
 
@@ -326,7 +341,7 @@ printf '>t\nA\n' > tiny.fa; $MB index -l tiny.fa x     -> same error
 ```
 **Fix:** use `max(initialMaxBuildSize, CHAR_PER_WORD)` whatever the total
 length. Exit non-zero on failure.
-**Rust:** the tiny reference works; `-b < 16` copies the bug.
+**Rust:** fixed (the first build window is at least 16 bases; failure exits non-zero).
 
 ### B10. `index -l -b 4294967296`: division by zero (Reproduced, UBSan)
 
@@ -334,7 +349,7 @@ The 64-bit block size is truncated to `int`, giving 0:
 ```
 bwtgen.c:371:46: runtime error: division by zero
 ```
-**Rust:** rejects values ≥ 2^31 (upstream accepts 2^31..2^32-1, see notes).
+**Rust:** fixed (`-b` is 64-bit; values ≤ 0 are rejected and values above 2^32-1 are capped at `u32::MAX`, so 2^31..2^32-1 works as upstream).
 
 ### B11. Integer overflow in option parsing (Reproduced, UBSan)
 
@@ -365,6 +380,7 @@ early when `n == 0` fixes it.
 
 `kalloc.c:222-223` prints `st.n_blocks` under `n_core=` and `st.n_cores` under
 `n_block=`.
+**Rust:** fixed.
 
 ---
 
@@ -373,15 +389,19 @@ early when `n == 0` fixes it.
 - **Hang on a crafted `.mbw`**: `mb_bwt_sa`/`mb_bwt_sa_batch` loop
   `while (k & mask)`. If a BWT has consistent counts but more than one inverse-Psi
   cycle, and a cycle contains no sampled row, the loop never ends. A step counter
-  limited to `seq_len` would fix this at no real cost.
+  limited to `seq_len` would fix this at no real cost. **Rust:** fixed (stops
+  with a clear error message after `seq_len` steps).
 - **FF/RR orientation mismatch**: `mb_pestat` assigns the direction relative to
   read 0, but `mb_pair_hits` calls `mb_pair_score(hk, hi)` with the two hits
   ordered by coordinate. For FF/RR libraries, reverse-strand fragments then look
-  up the wrong `pes[]` entry.
+  up the wrong `pes[]` entry. Mate rescue has the same mismatch: for FF/RR it
+  searches on the opposite side from where `mb_pestat` measured the mate.
+  **Rust:** fixed (direction is always taken relative to read 0).
 - **Gap-filling with negative lengths** (`align.c:663-672`): with `-k ≤ 17` in
   long-read mode, the window `dr - min(len_cur>>1,10) + min(len_prev>>1,10)` can
   be negative. `ksw` is then called with negative lengths, and the
-  `assert(qoff == ...)` in `mb_update_extra` aborts the run.
+  `assert(qoff == ...)` in `mb_update_extra` aborts the run. **Rust:** fixed
+  (the anchor is skipped; the earlier Rust version panicked).
 - **`libsais` return value ignored** (`index.c:81-91`): with an OpenMP build and
   a negative thread count, `a[]` is left uninitialized and `sa_to_bwt` reads
   garbage.
