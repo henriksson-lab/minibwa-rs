@@ -85,7 +85,7 @@ fn build_low_memory_bwt(
     reference_path: &str,
     output_path: &str,
     reference: &l2b_t,
-    block_size: i32,
+    block_size: i64,
     methylation: bool,
 ) -> io::Result<()> {
     let pac = if methylation {
@@ -663,14 +663,14 @@ pub fn main_genraw(argv: &[String]) -> (i32, String) {
     let argc = argv.len() as i32;
     let mut args = argv.to_vec();
     let mut o = KETOPT_INIT.clone();
-    let mut block_size = 10_000_000i32;
+    let mut block_size = 10_000_000i64;
     loop {
         let c = ketopt(&mut o, argc, &mut args, 1, "b:", Some(&long_opts));
         if c < 0 {
             break;
         }
         if c == 'b' as i32 {
-            block_size = kom_parse_num(o.arg.as_deref().unwrap_or("0")).0 as i32;
+            block_size = kom_parse_num(o.arg.as_deref().unwrap_or("0")).0;
         } else if c == 901 {
             return usage_genraw(true);
         }
@@ -928,7 +928,7 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
                 stage_start = std::time::Instant::now();
             }
             if low_mem != 0 {
-                build_low_memory_bwt(&fn_l2b, &fn_bwt, &l2b, block_size as i32, false)?;
+                build_low_memory_bwt(&fn_l2b, &fn_bwt, &l2b, block_size, false)?;
                 if is_meth == 0 {
                     l2b.ctg = Vec::new();
                     l2b.ambi = Vec::new();
@@ -942,7 +942,7 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
                     .map_err(|error| index_output_error(&fn_bwt, error))?;
                 drop(bwt);
                 if is_meth != 0 {
-                    build_low_memory_bwt(&fn_l2b, &fn_meth_bwt, &l2b, block_size as i32, true)?;
+                    build_low_memory_bwt(&fn_l2b, &fn_meth_bwt, &l2b, block_size, true)?;
                     let mut bwt = mb_bwt_load_raw(&fn_meth_bwt)
                         .ok_or_else(|| index_input_error(&fn_meth_bwt))?;
                     mb_bwt_gen_sa(&mut bwt, shift);

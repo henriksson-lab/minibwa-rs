@@ -267,8 +267,21 @@ pub fn QSufSortInsertSortSplit(
         I[pos] = -1;
         return;
     }
-    let mut key = vec![0i64; numItem as usize];
-    let mut pos = vec![0i64; numItem as usize];
+    // The caller sorts at most INSERT_SORT_NUM_ITEM items here, which fit in
+    // fixed stack arrays as in C. Larger direct calls use the heap.
+    const N: usize = INSERT_SORT_NUM_ITEM as usize;
+    let n = numItem as usize;
+    let mut key_stack = [0i64; N];
+    let mut pos_stack = [0i64; N];
+    let mut key_heap;
+    let mut pos_heap;
+    let (key, pos): (&mut [i64], &mut [i64]) = if n <= N {
+        (&mut key_stack[..n], &mut pos_stack[..n])
+    } else {
+        key_heap = vec![0i64; n];
+        pos_heap = vec![0i64; n];
+        (&mut key_heap, &mut pos_heap)
+    };
     for i in 0..numItem as usize {
         pos[i] = I[lowestPos as usize + i];
         key[i] = V[(pos[i] + numSortedChar) as usize];
@@ -446,6 +459,32 @@ pub fn QSufSortTransform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_sort_split_groups_by_key_on_stack_and_heap_paths() {
+        for n in [2usize, 7, 16, 17, 40] {
+            // Positions 0..n are sorted by the keys V[pos + 1], with ties.
+            let keys: Vec<i64> = (0..n).map(|i| ((i * 7 + 3) % 5) as i64 + 100).collect();
+            let mut V = vec![0i64; n + 1];
+            for (i, &k) in keys.iter().enumerate() {
+                V[i + 1] = k;
+            }
+            let mut I: Vec<i64> = (0..n as i64).collect();
+            QSufSortInsertSortSplit(&mut V, &mut I, 0, n as i64 - 1, 1);
+            let mut sorted: Vec<usize> = (0..n).collect();
+            sorted.sort_by_key(|&p| keys[p]);
+            for (rank, &p) in sorted.iter().enumerate() {
+                let group_end = sorted.iter().rposition(|&q| keys[q] == keys[p]).unwrap();
+                let group_start = sorted.iter().position(|&q| keys[q] == keys[p]).unwrap();
+                assert_eq!(V[p], group_end as i64, "n={n} rank={rank}");
+                if group_start == group_end {
+                    assert!(I[rank] < 0 || rank > 0 && I[rank - 1] < 0 || I[rank] == p as i64);
+                } else {
+                    assert!(I[rank] >= 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn generate_sa_from_inverse_follows_original_one_based_output() {

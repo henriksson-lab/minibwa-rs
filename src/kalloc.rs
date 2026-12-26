@@ -38,6 +38,23 @@ pub struct kmem_t {
     pub allocations: HashMap<usize, usize>,
 }
 
+/// Pointers currently owned by some pool, so that debug builds can catch a
+/// pool block freed without its pool (which `km_destroy` would free again).
+#[cfg(debug_assertions)]
+static POOL_BLOCKS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(debug_assertions)]
+fn pool_blocks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    POOL_BLOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn track_block(km: &mut kmem_t, ap: *mut u8, n_bytes: usize) {
+    km.allocations.insert(ap as usize, n_bytes);
+    #[cfg(debug_assertions)]
+    pool_blocks().insert(ap as usize);
+}
+
 /// Original C static function `panic` from `minibwa/kalloc.c:32`.
 pub fn panic(s: &str) -> ! {
     eprintln!("{s}");
@@ -74,6 +91,11 @@ pub fn km_init() -> kmem_t {
 }
 
 /// Original C global function `km_destroy` from `minibwa/kalloc.c:50`.
+///
+/// # Safety
+///
+/// Every block recorded in `km` must still be live: it must not have been
+/// freed through another pool or through `kfree(None, ..)`.
 pub unsafe fn km_destroy(km: Option<&mut kmem_t>) {
     let Some(km) = km else {
         return;
@@ -94,9 +116,30 @@ pub fn morecore(km: &mut kmem_t, nu: usize) -> usize {
 }
 
 /// Original C global function `kfree` from `minibwa/kalloc.c:80`.
+///
+/// # Safety
+///
+/// `ap` must be null or a live block returned by `kmalloc`, `kcalloc`,
+/// `krealloc` or `krelocate` with the same allocator: a block from pool `km`
+/// must be freed with `Some(km)`, and a block allocated with `None` must be
+/// freed with `None`. Freeing a pool block with `None` would make
+/// `km_destroy` free it a second time.
 pub unsafe fn kfree(km: Option<&mut kmem_t>, ap: *mut u8) {
     if ap.is_null() {
         return;
+    }
+    match &km {
+        Some(km) => debug_assert!(
+            km.allocations.contains_key(&(ap as usize)),
+            "kfree: block {ap:p} does not belong to this pool"
+        ),
+        None => {
+            #[cfg(debug_assertions)]
+            assert!(
+                !pool_blocks().contains(&(ap as usize)),
+                "kfree: block {ap:p} belongs to a pool but was freed without it"
+            );
+        }
     }
     let header = std::mem::size_of::<usize>();
     let base = ap.sub(header);
@@ -106,11 +149,18 @@ pub unsafe fn kfree(km: Option<&mut kmem_t>, ap: *mut u8) {
     dealloc(base, layout);
     if let Some(km) = km {
         km.allocations.remove(&(ap as usize));
+        #[cfg(debug_assertions)]
+        pool_blocks().remove(&(ap as usize));
         km.active = km.active.saturating_sub(size);
     }
 }
 
 /// Original C global function `kmalloc` from `minibwa/kalloc.c:128`.
+///
+/// # Safety
+///
+/// The returned block must be released only with `kfree` (or `krealloc`)
+/// using the same allocator argument; see `kfree`.
 pub unsafe fn kmalloc(km: Option<&mut kmem_t>, n_bytes: usize) -> *mut u8 {
     if n_bytes == 0 {
         return ptr::null_mut();
@@ -132,12 +182,16 @@ pub unsafe fn kmalloc(km: Option<&mut kmem_t>, n_bytes: usize) -> *mut u8 {
         km.capacity += total;
         km.active += n_bytes;
         km.largest = km.largest.max(total);
-        km.allocations.insert(ap as usize, n_bytes);
+        track_block(km, ap, n_bytes);
     }
     ap
 }
 
 /// Original C global function `kcalloc` from `minibwa/kalloc.c:157`.
+///
+/// # Safety
+///
+/// As for `kmalloc`.
 pub unsafe fn kcalloc(km: Option<&mut kmem_t>, count: usize, size: usize) -> *mut u8 {
     if size == 0 || count == 0 {
         return ptr::null_mut();
@@ -162,12 +216,17 @@ pub unsafe fn kcalloc(km: Option<&mut kmem_t>, count: usize, size: usize) -> *mu
         km.capacity += total;
         km.active += n_bytes;
         km.largest = km.largest.max(total);
-        km.allocations.insert(ap as usize, n_bytes);
+        track_block(km, ap, n_bytes);
     }
     ap
 }
 
 /// Original C global function `krealloc` from `minibwa/kalloc.c:168`.
+///
+/// # Safety
+///
+/// `ap` must satisfy the requirements of `kfree` for the same allocator. On
+/// success `ap` must no longer be used unless it is returned.
 pub unsafe fn krealloc(km: Option<&mut kmem_t>, ap: *mut u8, n_bytes: usize) -> *mut u8 {
     if n_bytes == 0 {
         kfree(km, ap);
@@ -203,6 +262,11 @@ pub unsafe fn krealloc(km: Option<&mut kmem_t>, ap: *mut u8, n_bytes: usize) -> 
 }
 
 /// Original C global function `krelocate` from `minibwa/kalloc.c:187`.
+///
+/// # Safety
+///
+/// `ap` must satisfy the requirements of `kfree` for `km`, and `n_bytes`
+/// must not exceed the size of the block at `ap`. On success `ap` is freed.
 pub unsafe fn krelocate(km: Option<&mut kmem_t>, ap: *mut u8, n_bytes: usize) -> *mut u8 {
     if km.is_none() || ap.is_null() {
         return ap;
@@ -229,13 +293,16 @@ pub fn km_stat(km: Option<&kmem_t>, s: &mut km_stat_t) {
     s.largest = km.largest;
 }
 
+/// Upstream prints the block count under `n_core=` and the core count under
+/// `n_block=`; each value is printed under its own label here.
+///
 /// Original C global function `km_stat_print` from `minibwa/kalloc.c:218`.
 pub fn km_stat_print(km: Option<&kmem_t>) -> String {
     let mut st = km_stat_t::default();
     km_stat(km, &mut st);
     format!(
         "[km_stat] cap={}, avail={}, largest={}, n_core={}, n_block={}\n",
-        st.capacity, st.available, st.largest, st.n_blocks, st.n_cores
+        st.capacity, st.available, st.largest, st.n_cores, st.n_blocks
     )
 }
 
@@ -271,12 +338,24 @@ mod tests {
             assert_eq!(st.n_blocks, 2);
             assert!(st.capacity >= st.available);
             assert!(km_stat_print(Some(&km)).starts_with("[km_stat] cap="));
-            assert!(km_stat_print(Some(&km)).ends_with("n_core=2, n_block=1\n"));
+            assert!(km_stat_print(Some(&km)).ends_with("n_core=1, n_block=2\n"));
             kfree(Some(&mut km), r);
             kfree(Some(&mut km), z);
             km_stat(Some(&km), &mut st);
             assert_eq!(st.n_blocks, 0);
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn kfree_without_pool_rejects_pool_blocks() {
+        let mut km = km_init();
+        let p = unsafe { kmalloc(Some(&mut km), 16) } as usize;
+        let freed = std::panic::catch_unwind(|| unsafe { kfree(None, p as *mut u8) });
+        assert!(freed.is_err());
+        unsafe { km_destroy(Some(&mut km)) };
+        assert!(km.allocations.is_empty());
+        assert!(!pool_blocks().contains(&p));
     }
 
     #[test]

@@ -684,6 +684,50 @@ mod tests {
     }
 
     #[test]
+    fn small_and_huge_block_sizes_build_the_same_bwt() {
+        // 1000 bases: many incremental blocks with small block sizes.
+        let n = 1000usize;
+        let mut state = 12345u32;
+        let bases: Vec<u8> = (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                ((state >> 16) & 3) as u8
+            })
+            .collect();
+        let mut packed = vec![0u8; n.div_ceil(CHAR_PER_BYTE as usize)];
+        for (i, &base) in bases.iter().enumerate() {
+            packed[i / CHAR_PER_BYTE as usize] |=
+                base << (BITS_IN_BYTE - ((i % CHAR_PER_BYTE as usize) as u32 + 1) * BIT_PER_CHAR);
+        }
+        let last_len = (n % CHAR_PER_BYTE as usize) as u8;
+        if last_len == 0 {
+            packed.push(0);
+        }
+        packed.push(last_len);
+        let dir = std::env::temp_dir();
+        let tag = format!("{}-{:?}", std::process::id(), std::thread::current().id());
+        let pac_path = dir.join(format!("minibwa-rs-bwtgen-blocks-{tag}.pac"));
+        std::fs::write(&pac_path, &packed).expect("write pac");
+        let build = |block_size: i64| {
+            let bwt_path = dir.join(format!("minibwa-rs-bwtgen-blocks-{tag}-{block_size}.bwt"));
+            let result = mb_bwtgen(&pac_path, &bwt_path, block_size).map(|()| {
+                std::fs::read(&bwt_path).expect("read generated BWT")
+            });
+            let _ = std::fs::remove_file(&bwt_path);
+            result
+        };
+        let reference = build(64).expect("block size 64");
+        // Upstream fails for block sizes below one word (16 bases).
+        for block_size in [1, 8, 15, 16, 100, 1 << 31, 1 << 32, i64::MAX] {
+            assert_eq!(build(block_size).expect("valid block size"), reference, "{block_size}");
+        }
+        for block_size in [0, -1, i64::MIN] {
+            assert!(build(block_size).is_err());
+        }
+        let _ = std::fs::remove_file(&pac_path);
+    }
+
+    #[test]
     fn construct_from_packed_and_mb_bwtgen_handle_small_pac_file() {
         let bases: Vec<u8> = (0..32).map(|i| ((i * 5 + 1) & 3) as u8).collect();
         let mut packed =
@@ -1495,7 +1539,8 @@ pub fn BWTIncBuildBwt(
 /// `sortedRank` and `insertBwt` must contain `numInsertBwt + 1` entries from
 /// incremental suffix sorting. The ranks other than the zero sentinel must
 /// be nondecreasing and no greater than `numOldBwt`. `oldBwt` must store
-/// `numOldBwt` packed bases followed by two padding words. `mergedBwt` must
+/// `numOldBwt` packed bases in at least `BWTResidentSizeInWord(numOldBwt) + 1`
+/// words; the merge reads at most one word past the last base. `mergedBwt` must
 /// hold `numOldBwt + numInsertBwt` packed bases and two padding words.
 #[allow(unused_assignments)]
 pub unsafe fn BWTIncMergeBwt(
@@ -2000,10 +2045,16 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
         );
         drop(relativeRank);
 
+        // The occurrence counts of the old BWT were last used for the absolute
+        // ranks above and are rebuilt for the merged BWT below. Free them
+        // before allocating the merged BWT to lower peak memory.
+        bwtInc.bwt.occValue = Vec::new();
         mergedBwt = vec![0u32; mergedBwtSizeInWord as usize + 2];
-        let mut oldBwt = std::mem::take(&mut bwtInc.bwt.bwtCode);
-        oldBwt.resize(oldBwt.len() + 2, 0);
-        // Both packed buffers have guard words for the merge's unaligned accesses.
+        let oldBwt = std::mem::take(&mut bwtInc.bwt.bwtCode);
+        // The old BWT is stored rounded up to the occurrence interval plus at
+        // least one guard word, which covers the merge's look-ahead reads, so
+        // it is used in place without copying.
+        assert!(oldBwt.len() as u64 > BWTResidentSizeInWord(bwtInc.bwt.textLength));
         unsafe {
             BWTIncMergeBwt(
                 &sortedRank,
@@ -2120,11 +2171,11 @@ pub fn BWTIncConstructFromPacked(
         initialMaxBuildSize as u32,
         incMaxBuildSize as u32,
     );
-    if totalTextLength < CHAR_PER_WORD && initialMaxBuildSize >= CHAR_PER_WORD {
-        // The build window is word-sized even when the entire input fits in
-        // a partial word. The first read below still uses the actual length.
-        bwtInc.initialMaxBuildSize = CHAR_PER_WORD;
-    }
+    // The first build window must hold at least one word, whatever the block
+    // size or the total length. Upstream fails here for block sizes under 16
+    // and for references shorter than a word. The first read below still uses
+    // the actual length, and larger block sizes are unaffected.
+    bwtInc.initialMaxBuildSize = bwtInc.initialMaxBuildSize.max(CHAR_PER_WORD);
     BWTIncSetBuildSizeAndTextAddr(&mut bwtInc)?;
 
     let mut textToLoad = if bwtInc.buildSize > totalTextLength {
@@ -2248,10 +2299,13 @@ pub fn BWTSaveBwtCodeAndOcc(
 }
 
 /// Original C global function `mb_bwtgen` from `minibwa/bwtgen.c:1588`.
+///
+/// Block sizes above `u32::MAX` are clamped to it. Upstream truncates the
+/// size to `int`, which divides by zero for 2^32.
 pub fn mb_bwtgen(
     fn_pac: &std::path::Path,
     fn_bwt: &std::path::Path,
-    block_size: i32,
+    block_size: i64,
 ) -> std::io::Result<()> {
     if block_size <= 0 {
         return Err(std::io::Error::new(
@@ -2259,9 +2313,10 @@ pub fn mb_bwtgen(
             "BWT construction requires a positive block size",
         ));
     }
+    let block_size = (block_size as u64).min(u64::from(u32::MAX));
     let fn_pac = c_path(fn_pac);
     let fn_bwt = c_path(fn_bwt);
-    let bwtInc = BWTIncConstructFromPacked(&fn_pac, block_size as u64, block_size as u64)?;
+    let bwtInc = BWTIncConstructFromPacked(&fn_pac, block_size, block_size)?;
     eprintln!(
         "[bwt_gen] Finished constructing BWT in {} iterations.",
         bwtInc.numberOfIterationDone

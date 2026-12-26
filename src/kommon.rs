@@ -237,6 +237,11 @@ pub fn kom_atol(str_: &str) -> i64 {
     kom_strtol(str_).0
 }
 
+/// C `strtod`: the value of the longest numeric prefix and its length in bytes.
+pub fn kom_strtod(str_: &str) -> (f64, usize) {
+    parse_c_float_prefix(str_)
+}
+
 pub fn kom_atof(str_: &str) -> f64 {
     parse_c_float_prefix(str_).0
 }

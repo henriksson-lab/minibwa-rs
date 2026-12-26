@@ -176,7 +176,14 @@ fn cli_map_and_mem_version_match_original() {
             "original status for {command}"
         );
         assert_eq!(rust.stdout, original.stdout, "stdout for {command}");
-        assert_eq!(rust.stderr, original.stderr, "stderr for {command}");
+        // Upstream `mem` silently ignores unknown options; the Rust port warns.
+        let mut expected_stderr = if command == "mem" {
+            b"[W::main_mem] unknown option '--version' ignored\n".to_vec()
+        } else {
+            Vec::new()
+        };
+        expected_stderr.extend_from_slice(&original.stderr);
+        assert_eq!(rust.stderr, expected_stderr, "stderr for {command}");
     }
 }
 
