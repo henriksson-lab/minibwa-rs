@@ -788,7 +788,7 @@ fn cli_fastmap_stdin_stdout_matches_original() {
 }
 
 #[test]
-fn cli_fastmap_malformed_fastq_stops_like_original_without_bseq_warning() {
+fn cli_fastmap_rejects_malformed_fastq() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -805,15 +805,16 @@ fn cli_fastmap_malformed_fastq_stops_like_original_without_bseq_warning() {
     let args = ["fastmap", "-l", "2", "-w", "2", &index, &reads_s];
     let rust = Command::new(rust_bin).args(args).output().unwrap();
     let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.code(), Some(0));
+    // Upstream stops silently with exit 0; Rust reports the record (DECISIONS D1).
     assert_eq!(original.status.code(), Some(0));
-    assert_eq!(rust.stdout, original.stdout);
-
+    assert_eq!(rust.status.code(), Some(1));
     let rust_stderr = String::from_utf8(rust.stderr).unwrap();
-    let original_stderr = String::from_utf8(original.stderr).unwrap();
-    let warning = "failed to parse the FASTA/FASTQ record";
-    assert!(!rust_stderr.contains(warning));
-    assert!(!original_stderr.contains(warning));
+    assert!(
+        rust_stderr.contains("FASTQ record 'bad' has 8 bases and 4 quality bytes"),
+        "{rust_stderr}"
+    );
+    // The records before the bad one are printed as upstream prints them.
+    assert!(original.stdout.starts_with(&rust.stdout));
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -848,7 +849,7 @@ fn cli_fastmap_raw_non_utf8_read_name_stdout_matches_original() {
 }
 
 #[test]
-fn cli_fastmap_overlong_fastq_quality_stops_like_original() {
+fn cli_fastmap_rejects_overlong_fastq_quality() {
     let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
     let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -869,10 +870,13 @@ fn cli_fastmap_overlong_fastq_quality_stops_like_original() {
     let args = ["fastmap", "-l", "19", "-w", "2", &index, &reads_s];
     let rust = Command::new(rust_bin).args(args).output().unwrap();
     let original = Command::new(original_bin).args(args).output().unwrap();
-    assert_eq!(rust.status.code(), Some(0));
+    // Upstream prints nothing and exits 0; Rust reports the record (DECISIONS D1).
     assert_eq!(original.status.code(), Some(0));
-    assert_eq!(rust.stdout, original.stdout);
+    assert!(original.stdout.is_empty());
+    assert_eq!(rust.status.code(), Some(1));
     assert!(rust.stdout.is_empty());
+    let rust_stderr = String::from_utf8_lossy(&rust.stderr);
+    assert!(rust_stderr.contains("FASTQ record 'bad'"), "{rust_stderr}");
 
     let _ = std::fs::remove_dir_all(dir);
 }
