@@ -376,6 +376,38 @@ mod tests {
     use crate::pe::mb_extra_t;
 
     #[test]
+    fn map_sai_rejects_qlen_inconsistent_with_sequence() {
+        let idx = mb_idx_load("minibwa/chrM-human", 0).expect("load index");
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        let seq = "GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
+        let mut b = mb_tbuf_init(1);
+        for qlen in [seq.len() as i64 + 1, -1, i64::from(i32::MAX) + 1] {
+            let mut u = mb_sai_v::default();
+            u.a.push(crate::bwt::mb_sai_t {
+                x: [1, 0],
+                size: 1,
+                info: 19,
+            });
+            u.n = 1;
+            let mut n_hit = -1;
+            let hits = mb_map_sai(
+                &opt,
+                &idx,
+                qlen,
+                seq,
+                crate::l2bit::l2b_meth_t::L2B_METH_NONE,
+                &mut u,
+                &mut n_hit,
+                &mut b,
+                None,
+            );
+            assert!(hits.is_empty(), "qlen {qlen}");
+            assert_eq!((n_hit, u.n), (0, 0), "qlen {qlen}");
+        }
+    }
+
+    #[test]
     fn match_length_uses_the_distance_between_large_reference_positions() {
         let boundary = i64::from(i32::MAX);
         let anchors = [
@@ -889,6 +921,17 @@ mod tests {
             ),
             (0, true, 32, 60, 2)
         );
+
+        // C adds the double .499 to the float product: 4000001 * (2/3) is
+        // 2666667.5f; in f32, 2666667.5 + 0.499 rounds up to 2666668.
+        let mut big = mb_hit_t {
+            cnt: 3,
+            score: 4_000_001,
+            ..Default::default()
+        };
+        let mut big2 = mb_hit_t::default();
+        mb_split_hit(&mut big, &mut big2, 1, 100, &anchors, &l2b);
+        assert_eq!((big2.score, big.score), (2_666_667, 1_333_334));
     }
 
     #[test]
@@ -1262,7 +1305,9 @@ pub fn mb_split_hit(
     r2.p = None;
     r2.set_split_inv(0);
     r2.cnt = r.cnt - n;
-    r2.score = ((r.score as f32 * (r2.cnt as f32 / r.cnt as f32)) + 0.499) as i32;
+    // C: `(int32_t)(r->score * ((float)r2->cnt / r->cnt) + .499)` -- float
+    // product, double addition.
+    r2.score = (f64::from(r.score as f32 * (r2.cnt as f32 / r.cnt as f32)) + 0.499) as i32;
     r2.as_ = r.as_ + n;
     if r.parent == r.id {
         r2.parent = MB_PARENT_TMP_PRI;
@@ -1843,7 +1888,10 @@ pub fn mb_map_sai(
         eprintln!("QN\t{}", dbg_qname_printf(qname));
     }
     *n_hit_ = 0;
-    if u.n == 0 {
+    // Public entry point: reject an inconsistent query length up front
+    // instead of panicking deep inside seeding/alignment.
+    let bad_qlen = qlen < 0 || qlen > i64::from(i32::MAX) || (seq0.len() as u64) < qlen as u64;
+    if u.n == 0 || bad_qlen {
         mb_sai_v_clear(u);
         return Vec::new();
     }

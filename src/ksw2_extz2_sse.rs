@@ -90,36 +90,39 @@ unsafe fn store16_at(slice: &mut [u8], offset: usize, value: [u8; 16]) {
 }
 
 #[inline(always)]
+fn lane_le(value: &[u8; 16], i: usize) -> i32 {
+    i32::from_le_bytes([
+        value[4 * i],
+        value[4 * i + 1],
+        value[4 * i + 2],
+        value[4 * i + 3],
+    ])
+}
+
+#[inline(always)]
 unsafe fn load_i32x4_at(slice: &[i32], offset: usize) -> [u8; 16] {
+    // Lanes are stored little-endian to match the s2n_lite fallback layout
+    // (a no-op on little-endian targets).
     let mut out = [0u8; 16];
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            slice.as_ptr().add(offset).cast::<u8>(),
-            out.as_mut_ptr(),
-            16,
-        );
+    for i in 0..4 {
+        // SAFETY: caller guarantees `offset + 4 <= slice.len()`.
+        let v = unsafe { *slice.get_unchecked(offset + i) };
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
     out
 }
 
 #[inline(always)]
 unsafe fn store_i32x4_at(slice: &mut [i32], offset: usize, value: [u8; 16]) {
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            value.as_ptr(),
-            slice.as_mut_ptr().add(offset).cast::<u8>(),
-            16,
-        );
+    for i in 0..4 {
+        // SAFETY: caller guarantees `offset + 4 <= slice.len()`.
+        unsafe { *slice.get_unchecked_mut(offset + i) = lane_le(&value, i) };
     }
 }
 
 #[inline(always)]
 unsafe fn i32x4_to_array(value: [u8; 16]) -> [i32; 4] {
-    let mut out = [0i32; 4];
-    unsafe {
-        std::ptr::copy_nonoverlapping(value.as_ptr(), out.as_mut_ptr().cast::<u8>(), 16);
-    }
-    out
+    std::array::from_fn(|i| lane_le(&value, i))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -815,6 +818,22 @@ mod tests {
         KSW_CIGAR_MATCH, KSW_EZ_APPROX_MAX, KSW_EZ_EXTZ_ONLY, KSW_EZ_GENERIC_SC, KSW_EZ_SCORE_ONLY,
         KSW_NEG_INF,
     };
+
+    #[test]
+    fn i32x4_helpers_use_little_endian_lane_layout() {
+        let lanes = [1, -2, i32::MAX, 0x0102_0304];
+        let mut buf = [0i32; 6];
+        buf[1..5].copy_from_slice(&lanes);
+        let v = unsafe { load_i32x4_at(&buf, 1) };
+        assert_eq!(
+            v,
+            crate::s2n_lite::_mm_setr_epi32(1, -2, i32::MAX, 0x0102_0304)
+        );
+        assert_eq!(unsafe { i32x4_to_array(v) }, lanes);
+        let mut out = [7i32; 6];
+        unsafe { store_i32x4_at(&mut out, 2, v) };
+        assert_eq!(out, [7, 7, 1, -2, i32::MAX, 0x0102_0304]);
+    }
 
     #[test]
     fn extz_uses_the_matrix_entry_for_a_one_symbol_alphabet() {
