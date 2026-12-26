@@ -106,6 +106,12 @@ pub(crate) unsafe fn seed_intv_batch_with(
     v: &mut [mb_sai_v],
 ) {
     const MAX_BATCH_SIZE: usize = 50;
+    // `v_ptr.add(j)` below needs `j < v.len()`; check once per batch.
+    let n_seq = n_seq.max(0);
+    assert!(
+        v.len() >= n_seq as usize && len.len() >= n_seq as usize,
+        "seed_intv_batch: n_seq exceeds the length/output slices"
+    );
     for vi in v.iter_mut().take(n_seq as usize) {
         mb_sai_v_clear(vi);
     }
@@ -666,8 +672,11 @@ pub fn mb_anchor_with_scratch(
         i += 1;
     }
     let m_a = max_occ.max(BATCH_SIZE) as usize;
-    a.clear();
-    a.resize(m_a.max(1), 0);
+    // Grow-only: `process_batch` writes `a[..m]` before reading it, so stale
+    // contents never leak and there is no need to zero-fill per read.
+    if a.len() < m_a {
+        a.resize(m_a, 0);
+    }
     b.clear();
     b.reserve(m_a.max(1).saturating_sub(b.capacity()));
     for (i, p) in aux.iter().enumerate() {
@@ -921,6 +930,60 @@ mod tests {
         assert!(v.n > 0);
         assert!(v.a.iter().all(|a| a.sid >> 1 == 0));
         assert!(v.a.iter().all(|a| a.len >= 19));
+    }
+
+    #[test]
+    fn anchor_scratch_is_grow_only_and_stale_contents_are_ignored() {
+        let idx = mb_idx_load("minibwa/chrM-human", 0).expect("load idx");
+        let seq = b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT"
+            .iter()
+            .map(|&c| match c {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                _ => 3,
+            })
+            .collect::<Vec<_>>();
+        let run = |a: &mut Vec<u64>| {
+            let mut u = mb_sai_v::default();
+            mb_seed_intv((), &idx.bwt, seq.len() as i32, &seq, 19, 10, &mut u);
+            let mut v = mb_anchor_v::default();
+            let (mut aux, mut sa, mut b) = (Vec::new(), Vec::new(), Vec::new());
+            mb_anchor_with_scratch(
+                (),
+                &idx,
+                &mut u,
+                19,
+                seq.len() as i32,
+                &seq,
+                l2b_meth_t::L2B_METH_NONE,
+                250,
+                &mut v,
+                &mut aux,
+                a,
+                &mut sa,
+                &mut b,
+            );
+            v.a
+        };
+        let fresh = run(&mut Vec::new());
+        assert!(!fresh.is_empty());
+        // Larger, garbage-filled scratch: kept as is (no shrink, no refill)
+        // and the result is unchanged.
+        let mut a = vec![u64::MAX; 1000];
+        assert_eq!(run(&mut a), fresh);
+        assert_eq!(a.len(), 1000);
+    }
+
+    #[test]
+    #[should_panic(expected = "n_seq exceeds")]
+    fn seed_batch_rejects_short_output_slice() {
+        let bwt = crate::bwt::mb_bwt_init();
+        let q = [0u8; 4];
+        let lens = [4, 4];
+        let seqs = [q.as_ptr(), q.as_ptr()];
+        let mut v = vec![mb_sai_v::default(); 1];
+        unsafe { mb_seed_intv_batch((), &bwt, 2, &lens, &seqs, 19, 10, &mut v) };
     }
 
     #[test]

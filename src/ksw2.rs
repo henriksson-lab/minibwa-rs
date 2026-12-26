@@ -292,7 +292,11 @@ pub fn ksw_apply_zdrop(
         let tl = t - ez.max_t;
         let ql = (r - t) - ez.max_q;
         let l = if tl > ql { tl - ql } else { ql - tl };
-        if zdrop >= 0 && ez.max as i32 - h > zdrop + l * e as i32 {
+        // Widened to i64: with a large `zdrop` (e.g. `opt.zdrop * opt.a`) or a
+        // long gap the i32 expression overflows (C: signed-overflow UB).
+        if zdrop >= 0
+            && i64::from(ez.max) - i64::from(h) > i64::from(zdrop) + i64::from(l) * i64::from(e)
+        {
             ez.zdropped = 1;
             return 1;
         }
@@ -345,6 +349,20 @@ mod tests {
             cigar[..n as usize],
             [5 << 4 | KSW_CIGAR_MATCH, 1 << 4 | KSW_CIGAR_INS]
         );
+    }
+
+    #[test]
+    fn apply_zdrop_does_not_overflow_with_huge_zdrop() {
+        // max - H is small, zdrop + l*e would overflow i32: must not z-drop.
+        let mut ez = ksw_extz_t::default();
+        assert_eq!(ksw_apply_zdrop(&mut ez, 1, 100, 0, 0, i32::MAX, 1), 0);
+        assert_eq!(ksw_apply_zdrop(&mut ez, 1, 50, 20, 10, i32::MAX, 127), 0);
+        assert_eq!(ez.zdropped, 0);
+        // max - H itself overflowing i32 (very negative H) still drops correctly.
+        let mut ez = ksw_extz_t::default();
+        assert_eq!(ksw_apply_zdrop(&mut ez, 1, i32::MAX - 1, 0, 0, 10, 1), 0);
+        assert_eq!(ksw_apply_zdrop(&mut ez, 1, -1000, 1, 0, 10, 1), 1);
+        assert_eq!(ez.zdropped, 1);
     }
 
     #[test]

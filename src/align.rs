@@ -1144,13 +1144,19 @@ pub fn mb_align1(
     let last = a[(as1 + cnt1 - 1) as usize];
     let mut ts = first.tpos + 1 - first.len as i64 + mb_min_int32(first.len >> 1, max_back) as i64;
     let mut qs = first.qpos + 1 - first.len + mb_min_int32(first.len >> 1, max_back);
-    let te_seed = last.tpos + 1 - mb_min_int32(last.len >> 1, max_back) as i64;
-    let qe_seed = last.qpos + 1 - mb_min_int32(last.len >> 1, max_back);
-    // Both trims can meet at the midpoint of a short even-length anchor.
-    // Extension still uses the available sequence on either side.
-    if te_seed < ts || qe_seed < qs || qs < 0 || qe_seed > qlen {
+    let mut te_seed = last.tpos + 1 - mb_min_int32(last.len >> 1, max_back) as i64;
+    let mut qe_seed = last.qpos + 1 - mb_min_int32(last.len >> 1, max_back);
+    if qs < 0 || qe_seed > qlen {
         return;
     }
+    // With overlapping anchors of different lengths (long-read mode, short
+    // -k), the trimmed end of the last anchor can lie before the trimmed
+    // start of the first one. Upstream then passes negative lengths on and
+    // trips an assert later. Clamp the window here; the gap-filling loop
+    // below skips such anchors, so the hit is still aligned instead of being
+    // reported with chain coordinates only.
+    te_seed = te_seed.max(ts);
+    qe_seed = qe_seed.max(qs);
     if (KOM_DBG_FLAG.load(Ordering::Relaxed) & MB_DBG_AN_POS) != 0 {
         for i in 0..r.cnt {
             let cur = &a[(r.as_ + i) as usize];
@@ -1329,6 +1335,13 @@ pub fn mb_align1(
             let qe = qe1 - d1 as i32;
             if (ai.flag & MB_SEED_LONG_JOIN) != 0 {
                 bw1 = (qe - qs).max((te - ts) as i32);
+            }
+            if te < ts || qe < qs {
+                // Anchor ends before the current position (see the window
+                // clamp above): skip it rather than slicing a negative range.
+                te1 = ts;
+                qe1 = qs;
+                continue;
             }
             l2b_getseq(&mi.l2b, tid, ts, te, &mut tseq[..(te - ts) as usize]);
             let qseq = &qseq0[rev as usize][qs as usize..qe as usize];
@@ -2618,6 +2631,86 @@ mod tests {
             );
             let extra = regs[0].p.as_ref().expect(preset);
             assert_eq!(extra.cigar(), &[12 << 4 | MB_CIGAR_MATCH], "{preset}");
+        }
+    }
+
+    /// Long-read mode with short seeds: the trimmed end of a later, longer
+    /// anchor can lie before the current position. This used to slice a
+    /// negative range (panic) or return an unaligned hit.
+    #[test]
+    fn align1_skips_anchor_whose_trimmed_end_precedes_current_position() {
+        let mi = mb_idx_t {
+            is_meth: 0,
+            l2b: l2b_t {
+                tot_len: 64,
+                n_ctg: 1,
+                ctg: vec![l2b_ctg_t {
+                    name: "ctg".to_string(),
+                    len: 64,
+                    off: 0,
+                    ..Default::default()
+                }],
+                pac: vec![0].into(),
+                ..Default::default()
+            },
+            bwt: mb_bwt_init(),
+        };
+        let qseq = vec![0u8; 48];
+        // (second anchor end): 31 -> negative window inside the gap-filling
+        // loop; 30 -> last anchor ends before the first anchor's trimmed start.
+        for end2 in [31i32, 30] {
+            let mut opt = mb_opt_t::default();
+            assert_eq!(crate::options::mb_opt_preset(&mut opt, "lr"), 0);
+            opt.min_chain_score = 1;
+            opt.min_dp_max = 1;
+            let mut regs = vec![mb_hit_t {
+                as_: 0,
+                cnt: 2,
+                score: 40,
+                score0: 40,
+                mlen: 40,
+                blen: 40,
+                ..Default::default()
+            }];
+            let mut anchors = vec![
+                mb_anchor_t {
+                    sid: 0,
+                    len: 15,
+                    qpos: 29,
+                    tpos: 29,
+                    ..Default::default()
+                },
+                mb_anchor_t {
+                    sid: 0,
+                    len: 30,
+                    qpos: end2,
+                    tpos: i64::from(end2),
+                    ..Default::default()
+                },
+            ];
+            let mut n_regs = regs.len() as i32;
+            mb_align_skeleton(
+                (),
+                &opt,
+                &mi,
+                qseq.len() as i32,
+                &qseq,
+                l2b_meth_t::L2B_METH_NONE,
+                &mut n_regs,
+                &mut regs,
+                &mut anchors,
+            );
+            assert_eq!(n_regs, 1, "end2={end2}");
+            let r = &regs[0];
+            let extra = r.p.as_ref().expect("hit must be aligned");
+            let qlen: u32 = extra
+                .cigar()
+                .iter()
+                .filter(|&&c| matches!(c & 0xf, MB_CIGAR_MATCH | MB_CIGAR_INS))
+                .map(|&c| c >> 4)
+                .sum();
+            assert_eq!(qlen as i32, r.qe - r.qs, "end2={end2}");
+            assert!(r.qs <= 22 && r.qe >= 30, "end2={end2}: {}..{}", r.qs, r.qe);
         }
     }
 }

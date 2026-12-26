@@ -92,36 +92,39 @@ unsafe fn store16_at(slice: &mut [u8], offset: usize, value: [u8; 16]) {
 }
 
 #[inline(always)]
+fn lane_le(value: &[u8; 16], i: usize) -> i32 {
+    i32::from_le_bytes([
+        value[4 * i],
+        value[4 * i + 1],
+        value[4 * i + 2],
+        value[4 * i + 3],
+    ])
+}
+
+#[inline(always)]
 unsafe fn load_i32x4_at(slice: &[i32], offset: usize) -> [u8; 16] {
+    // Lanes are stored little-endian to match the s2n_lite fallback layout
+    // (a no-op on little-endian targets).
     let mut out = [0u8; 16];
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            slice.as_ptr().add(offset).cast::<u8>(),
-            out.as_mut_ptr(),
-            16,
-        );
+    for i in 0..4 {
+        // SAFETY: caller guarantees `offset + 4 <= slice.len()`.
+        let v = unsafe { *slice.get_unchecked(offset + i) };
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
     out
 }
 
 #[inline(always)]
 unsafe fn store_i32x4_at(slice: &mut [i32], offset: usize, value: [u8; 16]) {
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            value.as_ptr(),
-            slice.as_mut_ptr().add(offset).cast::<u8>(),
-            16,
-        );
+    for i in 0..4 {
+        // SAFETY: caller guarantees `offset + 4 <= slice.len()`.
+        unsafe { *slice.get_unchecked_mut(offset + i) = lane_le(&value, i) };
     }
 }
 
 #[inline(always)]
 unsafe fn i32x4_to_array(value: [u8; 16]) -> [i32; 4] {
-    let mut out = [0i32; 4];
-    unsafe {
-        std::ptr::copy_nonoverlapping(value.as_ptr(), out.as_mut_ptr().cast::<u8>(), 16);
-    }
-    out
+    std::array::from_fn(|i| lane_le(&value, i))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -283,7 +286,6 @@ pub fn ksw_extd2_sse(
 ) {
     // SIMD note: the byte-state DP and exact-max scans use the
     // native-backed s2n_lite shim.
-    let h_qe = q as i32 + e as i32;
     if (q2 as i32) + (e2 as i32) < (q as i32) + (e as i32) {
         std::mem::swap(&mut q, &mut q2);
         std::mem::swap(&mut e, &mut e2);
@@ -1109,7 +1111,7 @@ pub fn ksw_extd2_sse(
                 }
             } else {
                 unsafe {
-                    *h_ptr = *v_ptr as i8 as i32 - h_qe;
+                    *h_ptr = *v_ptr as i8 as i32 - qe;
                     max_h_mut = *h_ptr;
                 }
                 max_t_mut = 0;
@@ -1141,6 +1143,11 @@ pub fn ksw_extd2_sse(
                 } else {
                     tlen as i32 + qlen as i32 - 1 - r_i32
                 };
+                // Intentional divergence: a signed i64 comparison. In C the
+                // left side is `int` (may overflow, UB) and is compared with
+                // the `uint32_t max:31` bitfield; widening avoids the overflow
+                // and the comparison stays signed even when the left side is
+                // negative.
                 if i64::from(r_h) + i64::from(rm) * i64::from(max_sc) + i64::from(end_bonus)
                     < i64::from(ez.max)
                 {
@@ -1192,11 +1199,11 @@ pub fn ksw_extd2_sse(
             } else {
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
-                    h0 = *v_ptr as i8 as i32 - h_qe;
+                    h0 = *v_ptr as i8 as i32 - qe;
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
-                    h0 = v[0] as i8 as i32 - h_qe;
+                    h0 = v[0] as i8 as i32 - qe;
                 }
                 last_h0_t = 0;
             }
@@ -1264,6 +1271,65 @@ mod tests {
     use crate::ksw2::{
         KSW_CIGAR_DEL, KSW_EZ_APPROX_MAX, KSW_EZ_GENERIC_SC, KSW_EZ_SCORE_ONLY, KSW_NEG_INF,
     };
+
+    #[test]
+    fn i32x4_helpers_use_little_endian_lane_layout() {
+        let lanes = [1, -2, i32::MAX, 0x0102_0304];
+        let mut buf = [0i32; 6];
+        buf[1..5].copy_from_slice(&lanes);
+        let v = unsafe { load_i32x4_at(&buf, 1) };
+        assert_eq!(
+            v,
+            crate::s2n_lite::_mm_setr_epi32(1, -2, i32::MAX, 0x0102_0304)
+        );
+        assert_eq!(unsafe { i32x4_to_array(v) }, lanes);
+        let mut out = [7i32; 6];
+        unsafe { store_i32x4_at(&mut out, 2, v) };
+        assert_eq!(out, [7, 7, 1, -2, i32::MAX, 0x0102_0304]);
+    }
+
+    /// UPSTREAM_BUGS A4: `H[0]` must use `q+e` after the gap pairs are swapped.
+    #[test]
+    fn extd_gap_pair_order_does_not_change_result() {
+        let mat = [
+            2, -4, -4, -4, -1, -4, 2, -4, -4, -1, -4, -4, 2, -4, -1, -4, -4, -4, 2, -1, -1, -1, -1,
+            -1, -1,
+        ];
+        let query = [0u8, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+        let mut target = query.to_vec();
+        target.splice(10..10, [3u8; 8]);
+        let run = |q: i8, e: i8, q2: i8, e2: i8, tgt: &[u8], flag: i32| {
+            let mut ez = ksw_extz_t::default();
+            ksw_extd2_sse(
+                (),
+                query.len() as i32,
+                &query,
+                tgt.len() as i32,
+                tgt,
+                5,
+                &mat,
+                q,
+                e,
+                q2,
+                e2,
+                -1,
+                100,
+                -1,
+                flag,
+                &mut ez,
+            );
+            ez
+        };
+        for flag in [0, KSW_EZ_APPROX_MAX, KSW_EZ_SCORE_ONLY] {
+            // identical sequences: the score is exactly 2 * len for any gap costs
+            let ez = run(23, 1, 12, 2, &query, flag);
+            assert_eq!(ez.score, 40, "flag {flag}");
+            assert_eq!(ez, run(12, 2, 23, 1, &query, flag), "flag {flag}");
+            let a = run(23, 1, 12, 2, &target, flag);
+            let b = run(12, 2, 23, 1, &target, flag);
+            assert_eq!(a, b, "flag {flag}");
+        }
+    }
 
     #[test]
     fn extd_uses_second_affine_gap_for_long_deletion() {
