@@ -649,6 +649,22 @@ pub fn max_bw_from_mm(opt: &mb_opt_t, mm: i32) -> i32 {
         .min(i64::from(i32::MAX)) as i32
 }
 
+/// The gap cost when the two-piece model reduces to one affine piece.
+///
+/// Upstream calls the single-affine kernel only when both pairs are equal. When
+/// the pair that is cheaper for a one-base gap also has the smaller or equal
+/// extension penalty, that piece is the cheaper one for every gap length, so the
+/// model is single-affine too. `ksw_extd2_sse` reports wrong scores for such
+/// settings (e.g. `-O 12,23 -E 1,2`; UPSTREAM_BUGS D7), so use `ksw_extz2_sse`.
+fn single_affine_gap(opt: &mb_opt_t) -> Option<(i32, i32)> {
+    let (a, b) = if opt.q + opt.e <= opt.q2 + opt.e2 {
+        ((opt.q, opt.e), (opt.q2, opt.e2))
+    } else {
+        ((opt.q2, opt.e2), (opt.q, opt.e))
+    };
+    (a.1 <= b.1).then_some(a)
+}
+
 /// Original C static function `mb_align_pair` from `minibwa/align.c:328`.
 pub fn mb_align_pair(
     km: (),
@@ -731,7 +747,7 @@ pub fn mb_align_pair(
     if opt.max_sw_mat > 0 && (tlen as i64) * (qlen as i64) > opt.max_sw_mat {
         ksw_reset_extz(ez);
         ez.zdropped = 1;
-    } else if opt.q == opt.q2 && opt.e == opt.e2 {
+    } else if let Some((q, e)) = single_affine_gap(opt) {
         ksw_extz2_sse(
             km,
             qlen,
@@ -740,8 +756,8 @@ pub fn mb_align_pair(
             tseq,
             5,
             mat,
-            opt.q as i8,
-            opt.e as i8,
+            q as i8,
+            e as i8,
             w,
             zdrop.saturating_mul(opt.a),
             end_bonus,
@@ -1933,6 +1949,27 @@ mod tests {
     use crate::map_algo::mb_idx_t;
     use crate::options::{mb_opt_init, mb_opt_t};
     use crate::pe::mb_extra_t;
+
+    #[test]
+    fn degenerate_two_piece_gap_uses_single_affine_kernel() {
+        let mut opt = mb_opt_t::default();
+        let mut set = |q, q2, e, e2| {
+            opt.q = q;
+            opt.q2 = q2;
+            opt.e = e;
+            opt.e2 = e2;
+            single_affine_gap(&opt)
+        };
+        // Default two-piece model: the second piece is cheaper for long gaps.
+        assert_eq!(set(12, 23, 2, 1), None);
+        // Equal pairs, as upstream.
+        assert_eq!(set(4, 4, 2, 2), Some((4, 2)));
+        // The second piece is never cheaper (UPSTREAM_BUGS D7).
+        assert_eq!(set(12, 23, 1, 2), Some((12, 1)));
+        assert_eq!(set(12, 23, 2, 2), Some((12, 2)));
+        // After ordering by one-base cost: (12,1) beats (12,2) at every length.
+        assert_eq!(set(12, 12, 2, 1), Some((12, 1)));
+    }
 
     #[test]
     fn reference_flank_length_accepts_large_contig_distances() {

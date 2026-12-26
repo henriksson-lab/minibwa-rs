@@ -2255,7 +2255,9 @@ fn cli_map_scoring_and_chaining_option_matrix_stdout_matches_original() {
     let reads = format!("{manifest_dir}/minibwa/test/chrM-read_1.fa.gz");
 
     for extra in [
-        vec!["-A", "2", "-B", "6", "-O", "3,9", "-E", "1,2", "-a"],
+        // -O 3,9 -E 1,2 would be a degenerate two-piece model, where upstream
+        // reports wrong scores (UPSTREAM_BUGS D7); use a real two-piece model.
+        vec!["-A", "2", "-B", "6", "-O", "3,9", "-E", "2,1", "-a"],
         vec!["-k", "19", "-c", "500", "-g", "5k", "-w", "50", "-W", "200"],
         vec!["-m", "15", "-p", "0.75", "-N", "2"],
         vec!["-s", "10", "-a"],
@@ -4161,5 +4163,43 @@ fn cli_index_keeps_final_lone_cr_reference_line_like_original() {
     assert_eq!(rust_l2b.tot_len, 301);
     assert_eq!(rust_l2b.tot_len, original_l2b.tot_len);
     assert_eq!(rust_l2b.pac[..], original_l2b.pac[..]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_degenerate_two_piece_gap_scores_like_single_affine() {
+    // With -O 12,23 -E 1,2 the second gap piece is never cheaper, so scores must
+    // equal -O 12 -E 1. Upstream's extd2 reports AS:i:241 here (UPSTREAM_BUGS D7).
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    if !std::path::Path::new(&format!("{index}.mbw")).exists() {
+        eprintln!("skipping: {index}.mbw not found");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("minibwa-rs-degenerate-gap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reads = dir.join("r.fa");
+    std::fs::write(
+        &reads,
+        b">r2\nAGTTTGAAGTCCTTGAGAGAGGATTATGATGCGACTGTGAGTGCGTTCGTAGTTTGAGTTTGCTAGGCAGAATAGTGCTTAATGAGGATGTAAGCCCGTGGTATGAGAATGACTGCGCCGGTGAAGCCTTCAGGGGGTTTGGATGAGAAT\n",
+    )
+    .unwrap();
+    let run = |gap: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_minibwa-rs"))
+            .arg("map")
+            .args(gap)
+            .arg(index)
+            .arg(&reads)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let sam = String::from_utf8(out.stdout).unwrap();
+        let line = sam.lines().find(|l| !l.starts_with('@')).unwrap().to_string();
+        let f: Vec<&str> = line.split('\t').collect();
+        let as_tag = f.iter().find(|t| t.starts_with("AS:i:")).unwrap().to_string();
+        (f[5].to_string(), as_tag)
+    };
+    let single = run(&["-O", "12", "-E", "1"]);
+    assert_eq!(single, ("22M1I26M5D21M4I76M".to_string(), "AS:i:244".to_string()));
+    assert_eq!(run(&["-O", "12,23", "-E", "1,2"]), single);
     let _ = std::fs::remove_dir_all(&dir);
 }
