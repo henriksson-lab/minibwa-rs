@@ -80,6 +80,68 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
 - **D19**: `bench -b 2a` checksums differ from upstream, because Rust's `rank2a`
   swaps `k > l` within a block where upstream returns garbage.
 
+- **D16 addendum**: The constant-cost load check also verifies the whole first
+  count block (including the 8-bit half-counts). Under `validateinput`,
+  `validate_bwt` also walks the inverse-Psi chain once (O(seq_len), about the
+  cost of building the SA) to check `primary` and every SA sample. Without
+  `validateinput`, about 72–75% of random bit-flips in the BWT body still panic
+  at load, and a corrupt `primary` hits the D2 panic.
+- **D20 (revises D5)**: The insert-size std floor (1.0) applies only when std is
+  0 or NaN, and only in pair scoring. The `mean and std.dev` diagnostic and the
+  proper-pair boundaries use the measured value, so a std in (0,1) gives output
+  identical to upstream. The `-I` path keeps its integer floor.
+- **D21 (revises D6)**: Zero-score substitutions (`-B 0`) are counted separately
+  and added only to NM (SAM NM and XA). `mlen` keeps upstream's value, so md:i,
+  identity, PAF column 10 and `dp_max2` are identical to upstream.
+  *Alternative:* the round-1 version changed `mlen` too.
+- **D22**: A seed occurrence that crosses a contig, strand or bisulfite-copy
+  boundary is split into per-contig anchors (each at least the minimum seed
+  length) instead of dropped. Junction reads then map with soft clips plus a
+  supplementary record (UPSTREAM_BUGS: junction reads, see round-2 audit).
+  *Alternative:* re-seed (more BWT work per read; it doesn't help unique
+  junctions). *Why:* reads that don't cross a boundary are untouched. On a
+  199-contig test reference every read that differed from upstream crossed a cut.
+  Also: public `seed::process_batch` gained a `min_len` parameter.
+- **D23**: Scoring options are rejected when `max(b, b_ts, b_ambi) >
+  2*min(q+e, q2+e2)` (the kernels refuse to align and upstream aborts), when
+  `a + 2(q+e) > 127` for the first pair (extz2, which mate rescue also uses), or
+  when `(q+e)+(q2+e2) > 128` (extd2). These are the measured exact limits of the
+  8-bit kernels; outside them upstream gives garbage. The old looser check
+  `a + max(q+e, q2+e2) <= 127` was dropped. *Alternative:* minimap2's
+  `(q+e)+(q2+e2) <= 127`, or accepting the options and treating a refused kernel
+  call as a z-drop.
+- **D24**: `-E 0`, `-E x,0` and `-A 0` stay rejected. Upstream divides by e, e2
+  and a, which is UB and a SIGFPE on x86; it only appears to work on arm64.
+- **D25**: A gap-filling window with one empty side becomes an I or D op costing
+  `min(q+L*e, q2+L*e2)`, and a kernel call that returns no CIGAR (without a
+  z-drop) is handled like a z-drop; `dp_score` additions saturate. Upstream
+  asserts here. *Alternative:* skip the anchor.
+- **D26**: `mb_align1_inv` uses log gap costs for long reads, as `mb_align1` and
+  minimap2 do. This changes ms:i/md:i of inversion hits compared with upstream
+  (UPSTREAM_BUGS round-2 U3).
+- **D27**: When the two-piece gap model degenerates (the pair that is cheaper for
+  a one-base gap also has the smaller or equal extension), the single-affine
+  kernel is used with that pair (UPSTREAM_BUGS D7). Output differs from upstream
+  only for such settings, e.g. `-O 12,23 -E 1,2`, `-O 3,9 -E 1,2`.
+  *Alternative:* reject them like minimap2 does.
+- **D28**: `index`/`genbwt -t <= 0` is an error ("thread count must be
+  positive", matching `map`), and larger values are capped at the available
+  parallelism. Output doesn't depend on the thread count.
+- **D29**: A malformed reference FASTQ record (quality length ≠ sequence length,
+  or a `+` line without a newline at EOF) is a hard error in `index`, whatever
+  the features. Upstream writes a truncated index and exits 0 (UPSTREAM_BUGS D8).
+  Round 1 had kept upstream's behaviour outside `validateinput`.
+- **D30**: Option values that crash upstream are rejected with an error and exit
+  1: `map`/`mem -t <= 0` and `-k <= 0`; `fastmap -l <= 0`, `-w < 0` and `-s < 1`
+  (new); a missing index (UPSTREAM_BUGS D3). *Alternative for `fastmap -s 0`:*
+  print nothing, which is what Rust did before.
+- **D31**: The `[M::main] CMD:` line is printed in argv order as permuted by
+  ketopt, like upstream. `ketopt` records the permuted argv (thread-local) when
+  parsing finishes, and `cli.rs` collects it. *Alternative:* have each command
+  pass its permuted argv back explicitly.
+- **D32**: `api_test_ex_batch::process_batch` returns bytes; `process_batch_bytes`
+  is kept as an alias.
+
 Not verified in round 1: big-endian and 32-bit x86 (type-checked only),
 creating non-UTF-8 file names (macOS refuses them), and release-build
 performance.

@@ -480,3 +480,25 @@ an empty name (index) only at these sizes.
 ### D6. `bench -n 0` on a missing index exits 0 (Reproduced)
 
 This belongs with B3: the index load is unchecked.
+
+### D7. Two-piece gap model reports wrong scores when the second piece is never cheaper (Reproduced)
+
+`align.c:373` uses the single-affine kernel only when `q == q2 && e == e2`. Otherwise it calls
+`ksw_extd2_sse`, which gives wrong scores when, after its internal swap, `e <= e2`, i.e. when the
+second piece is never cheaper and the model is really single-affine. The CIGARs are right; AS is
+too low:
+```
+read 22M1I26M5D21M4I76M:   -O 12 -E 1        ->  AS:i:244   (correct: 290 - 13 - 17 - 16)
+                           -O 12,23 -E 1,2   ->  AS:i:241   (same CIGAR, same costs)
+                           -O 12,40 -E 1,3   ->  AS:i:238
+```
+minimap2 rejects such settings. **Fix:** use the single-affine kernel with the cheaper pair
+whenever that pair's extension is ≤ the other's.
+**Rust:** fixed this way (DECISIONS D27).
+
+### D8. A malformed reference FASTQ silently truncates the index (Reproduced)
+
+`l2b_import` stops at the first record that kseq rejects (-2), writes the contigs read so far,
+and exits 0. With c2's quality shorter than its sequence, the index holds only c1 (`n_ctg=1`,
+300 bp) and c2/c3 are silently missing.
+**Rust:** fails with an error (DECISIONS D29).
