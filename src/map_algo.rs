@@ -51,9 +51,12 @@ pub struct mb_tbuf_s {
 }
 pub type mb_tbuf_t = mb_tbuf_s;
 
-fn c_str(s: &str) -> &str {
-    let end = s.as_bytes().iter().position(|&c| c == 0).unwrap_or(s.len());
-    &s[..end]
+/// `prefix` up to its first NUL, followed by `suffix`, as a file name.
+fn idx_file_name(prefix: &[u8], suffix: &str) -> std::path::PathBuf {
+    let end = prefix.iter().position(|&c| c == 0).unwrap_or(prefix.len());
+    let mut name = prefix[..end].to_vec();
+    name.extend_from_slice(suffix.as_bytes());
+    crate::kommon::c_bytes_path(&name)
 }
 
 fn indices_match(l2b: &l2b_t, bwt: &mb_bwt_t, is_meth: i32) -> bool {
@@ -102,10 +105,16 @@ pub(crate) fn validate_mapping_index(idx: &mb_idx_t) -> io::Result<()> {
 }
 
 /// Original C global function `mb_idx_load` from `minibwa/map-algo.c:19`.
-pub fn mb_idx_load(prefix: &str, is_meth: i32) -> Option<mb_idx_t> {
-    let prefix = c_str(prefix);
+///
+/// `prefix` may be any OS string; on Unix its bytes are used as given, so
+/// prefixes that are not valid UTF-8 work as in C.
+pub fn mb_idx_load<P: AsRef<std::ffi::OsStr> + ?Sized>(
+    prefix: &P,
+    is_meth: i32,
+) -> Option<mb_idx_t> {
+    let prefix = crate::kommon::os_str_bytes(prefix.as_ref());
     let t0 = std::env::var_os("MINIBWA_RS_LOAD_TIMING").map(|_| std::time::Instant::now());
-    let l2b = l2b_load(format!("{prefix}.l2b"))?;
+    let l2b = l2b_load(idx_file_name(&prefix, ".l2b"))?;
     let t_l2b = t0.map(|t0| {
         let t_l2b = std::time::Instant::now();
         eprintln!(
@@ -114,11 +123,7 @@ pub fn mb_idx_load(prefix: &str, is_meth: i32) -> Option<mb_idx_t> {
         );
         t_l2b
     });
-    let bwt_name = if is_meth != 0 {
-        format!("{prefix}.meth.mbw")
-    } else {
-        format!("{prefix}.mbw")
-    };
+    let bwt_name = idx_file_name(&prefix, if is_meth != 0 { ".meth.mbw" } else { ".mbw" });
     let mut bwt = mb_bwt_load(bwt_name)?;
     if !indices_match(&l2b, &bwt, is_meth) {
         return None;
@@ -156,14 +161,14 @@ pub fn mb_idx_load(prefix: &str, is_meth: i32) -> Option<mb_idx_t> {
 ///
 /// The index files must remain unchanged, including their length, for as long
 /// as the returned index or any of its clones are in use.
-pub fn mb_idx_load_mmap(prefix: &str, is_meth: i32, preload: i32) -> Option<mb_idx_t> {
-    let prefix = c_str(prefix);
-    let l2b = l2b_load_mmap(format!("{prefix}.l2b"), preload)?;
-    let bwt_name = if is_meth != 0 {
-        format!("{prefix}.meth.mbw")
-    } else {
-        format!("{prefix}.mbw")
-    };
+pub fn mb_idx_load_mmap<P: AsRef<std::ffi::OsStr> + ?Sized>(
+    prefix: &P,
+    is_meth: i32,
+    preload: i32,
+) -> Option<mb_idx_t> {
+    let prefix = crate::kommon::os_str_bytes(prefix.as_ref());
+    let l2b = l2b_load_mmap(idx_file_name(&prefix, ".l2b"), preload)?;
+    let bwt_name = idx_file_name(&prefix, if is_meth != 0 { ".meth.mbw" } else { ".mbw" });
     let mut bwt = mb_bwt_load_mmap(bwt_name, preload)?;
     if !indices_match(&l2b, &bwt, is_meth) {
         return None;
@@ -182,7 +187,7 @@ pub fn mb_idx_destroy(idx: Option<mb_idx_t>) {
 }
 
 /// Original C global function `mb_idx_ctg_name` from `minibwa/map-algo.c:52`.
-pub fn mb_idx_ctg_name(idx: &mb_idx_t, tid: i32) -> Option<&str> {
+pub fn mb_idx_ctg_name(idx: &mb_idx_t, tid: i32) -> Option<&[u8]> {
     if tid >= 0 && tid < idx.l2b.n_ctg as i32 {
         Some(&idx.l2b.ctg[tid as usize].name)
     } else {
@@ -380,7 +385,7 @@ mod tests {
         let idx = mb_idx_load("minibwa/chrM-human", 0).expect("load index");
         let mut opt = mb_opt_t::default();
         mb_opt_init(&mut opt);
-        let seq = "GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
+        let seq = b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT".as_slice();
         let mut b = mb_tbuf_init(1);
         for qlen in [seq.len() as i64 + 1, -1, i64::from(i32::MAX) + 1] {
             let mut u = mb_sai_v::default();
@@ -431,9 +436,9 @@ mod tests {
 
     #[test]
     fn debug_qname_helpers_use_c_string_boundaries() {
-        assert_eq!(dbg_qname_or_star(Some("read\0hidden")), "read");
+        assert_eq!(dbg_qname_or_star(Some(b"read\0hidden")), "read");
         assert_eq!(dbg_qname_or_star(None), "*");
-        assert_eq!(dbg_qname_printf(Some("read\0hidden")), "read");
+        assert_eq!(dbg_qname_printf(Some(b"read\0hidden")), "read");
         assert_eq!(dbg_qname_printf(None), "(null)");
     }
 
@@ -441,7 +446,7 @@ mod tests {
     fn idx_load_reads_real_chrm_index() {
         let idx = mb_idx_load("minibwa/chrM-human", 0).expect("load index");
         assert_eq!(idx.is_meth, 0);
-        assert_eq!(mb_idx_ctg_name(&idx, 0), Some("chrM"));
+        assert_eq!(mb_idx_ctg_name(&idx, 0), Some(&b"chrM"[..]));
         assert_eq!(mb_idx_ctg_len(&idx, 0), 16569);
         assert_eq!(mb_idx_ctg_name(&idx, 1), None);
         assert_eq!(mb_idx_ctg_len(&idx, -1), -1);
@@ -468,7 +473,7 @@ mod tests {
     fn idx_load_prefix_stops_at_embedded_nul_like_c() {
         let idx = mb_idx_load("minibwa/chrM-human\0hidden", 0).expect("load index");
         assert_eq!(idx.is_meth, 0);
-        assert_eq!(mb_idx_ctg_name(&idx, 0), Some("chrM"));
+        assert_eq!(mb_idx_ctg_name(&idx, 0), Some(&b"chrM"[..]));
         assert_eq!(mb_idx_ctg_len(&idx, 0), 16569);
     }
 
@@ -528,7 +533,7 @@ mod tests {
         let mut opt = mb_opt_t::default();
         mb_opt_init(&mut opt);
         opt.flag |= MB_F_NO_ALN;
-        let seq = "GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
+        let seq: &[u8] = b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
         let mut n_hit = 0;
         let hits = mb_map(
             &opt,
@@ -538,7 +543,7 @@ mod tests {
             0,
             &mut n_hit,
             None,
-            Some("chrM_prefix"),
+            Some(b"chrM_prefix"),
         );
         assert_eq!(n_hit as usize, hits.len());
         assert!(n_hit > 0);
@@ -555,13 +560,13 @@ mod tests {
         opt.flag &= !MB_F_PE;
         opt.sb_seq = 2;
         opt.sb_len = 1000;
-        let seqs = [
-            "GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT",
-            "ATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT",
+        let seqs: [&[u8]; 2] = [
+            b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT",
+            b"ATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT",
         ];
         let qlen = seqs.iter().map(|s| s.len() as i32).collect::<Vec<_>>();
         let mut n_hit = vec![0i32; seqs.len()];
-        let names = ["r0", "r1"];
+        let names: [&[u8]; 2] = [b"r0", b"r1"];
         let hits = mb_map_batch(
             &opt,
             &idx,
@@ -596,15 +601,15 @@ mod tests {
         let mut opt = mb_opt_t::default();
         mb_opt_init(&mut opt);
         let mut n_hit = [0];
-        let error = try_mb_map(&opt, &idx, 20, "A", 0, &mut n_hit[0], None, None).unwrap_err();
+        let error = try_mb_map(&opt, &idx, 20, b"A", 0, &mut n_hit[0], None, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
         let error =
-            try_mb_map_batch(&opt, &idx, 1, &[20], &["A"], &mut n_hit, None, None).unwrap_err();
+            try_mb_map_batch(&opt, &idx, 1, &[20], &[b"A"], &mut n_hit, None, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
         let error =
-            try_mb_map_batch(&opt, &idx, 2, &[1], &["A"], &mut n_hit, None, None).unwrap_err();
+            try_mb_map_batch(&opt, &idx, 2, &[1], &[b"A"], &mut n_hit, None, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
         let mut n_hit = [3, 5];
@@ -613,7 +618,7 @@ mod tests {
             &idx,
             2,
             &[i32::MIN, -1],
-            &["A", "A"],
+            &[b"A", b"A"],
             &mut n_hit,
             None,
             None,
@@ -630,10 +635,10 @@ mod tests {
         let mut opt = mb_opt_t::default();
         mb_opt_init(&mut opt);
         let mut n_hit = [0];
-        let error = try_mb_map(&opt, &idx, 1, "A", 0, &mut n_hit[0], None, None).unwrap_err();
+        let error = try_mb_map(&opt, &idx, 1, b"A", 0, &mut n_hit[0], None, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let error =
-            try_mb_map_batch(&opt, &idx, 1, &[1], &["A"], &mut n_hit, None, None).unwrap_err();
+            try_mb_map_batch(&opt, &idx, 1, &[1], &[b"A"], &mut n_hit, None, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let mut out = Vec::new();
         let error = crate::map_main::try_mb_map_file_write(
@@ -656,7 +661,7 @@ mod tests {
         mb_opt_init(&mut opt);
         opt.flag |= MB_F_METH | MB_F_NO_ALN;
         opt.flag &= !MB_F_PE;
-        let seq = "GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
+        let seq: &[u8] = b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
 
         let mut n_single = -1;
         let single = mb_map(
@@ -667,7 +672,7 @@ mod tests {
             1,
             &mut n_single,
             None,
-            Some("meth-single"),
+            Some(b"meth-single"),
         );
         assert!(single.is_empty());
         assert_eq!(n_single, 0);
@@ -681,7 +686,7 @@ mod tests {
             &[seq],
             &mut n_hit,
             None,
-            Some(&["meth-batch"]),
+            Some(&[b"meth-batch"]),
         );
         assert!(batch.is_empty());
         assert_eq!(n_hit[0], 123);
@@ -731,7 +736,7 @@ mod tests {
             n_ctg: 1,
             m_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 comm: None,
                 len: 1000,
                 off: 0,
@@ -810,7 +815,7 @@ mod tests {
             n_ctg: 1,
             m_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 comm: None,
                 len: 1000,
                 off: 0,
@@ -860,7 +865,7 @@ mod tests {
             n_ctg: 1,
             m_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 comm: None,
                 len: 1000,
                 off: 0,
@@ -1824,15 +1829,15 @@ pub fn mb_set_mapq(
 }
 
 /// Original C static function `mb_dbg_seed` from `minibwa/map-algo.c:513`.
-fn dbg_qname_or_star(qname: Option<&str>) -> &str {
-    qname.map(mb_cstr_prefix).unwrap_or("*")
+fn dbg_qname_or_star(qname: Option<&[u8]>) -> std::borrow::Cow<'_, str> {
+    qname.map_or(std::borrow::Cow::Borrowed("*"), mb_cstr_prefix)
 }
 
-fn dbg_qname_printf(qname: Option<&str>) -> &str {
-    qname.map(mb_cstr_prefix).unwrap_or("(null)")
+fn dbg_qname_printf(qname: Option<&[u8]>) -> std::borrow::Cow<'_, str> {
+    qname.map_or(std::borrow::Cow::Borrowed("(null)"), mb_cstr_prefix)
 }
 
-pub fn mb_dbg_seed(n: i64, u: &[mb_sai_t], qname: Option<&str>) {
+pub fn mb_dbg_seed(n: i64, u: &[mb_sai_t], qname: Option<&[u8]>) {
     let name = dbg_qname_or_star(qname);
     for p in u.iter().take(n as usize) {
         eprintln!(
@@ -1846,8 +1851,8 @@ pub fn mb_dbg_seed(n: i64, u: &[mb_sai_t], qname: Option<&str>) {
 }
 
 /// Original C static function `mb_dbg_anchor` from `minibwa/map-algo.c:522`.
-pub fn mb_dbg_anchor(idx: &mb_idx_t, qlen: i32, n: i64, a: &[mb_anchor_t], qname: Option<&str>) {
-    let name = qname.map(mb_cstr_prefix).unwrap_or("*");
+pub fn mb_dbg_anchor(idx: &mb_idx_t, qlen: i32, n: i64, a: &[mb_anchor_t], qname: Option<&[u8]>) {
+    let name = dbg_qname_or_star(qname);
     for ai in a.iter().take(n as usize) {
         let rid = (ai.sid >> 1) as usize;
         let rev = ai.sid & 1;
@@ -1875,12 +1880,12 @@ pub fn mb_map_sai(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     qlen: i64,
-    seq0: &str,
+    seq0: &[u8],
     mt: l2b_meth_t,
     u: &mut mb_sai_v,
     n_hit_: &mut i32,
     b: &mut mb_tbuf_t,
-    qname: Option<&str>,
+    qname: Option<&[u8]>,
 ) -> Vec<mb_hit_t> {
     const MIN_RECHAIN_LEN: i32 = 1000;
     const MIN_RECHAIN_RATIO: f64 = 0.1;
@@ -1899,9 +1904,9 @@ pub fn mb_map_sai(
     hash ^= (mb_hash64(qlen as u64).wrapping_add(mb_hash64(opt.seed as u64))) as u32;
     hash = mb_hash64(hash as u64) as u32;
     let seq: Vec<u8> = seq0
-        .bytes()
+        .iter()
         .take(qlen as usize)
-        .map(|c| crate::kommon::KOM_NT4_TABLE[c as usize])
+        .map(|&c| crate::kommon::KOM_NT4_TABLE[c as usize])
         .collect();
     let hi_cov = mb_cal_high_cov((), u.n as i32, &u.a, opt.max_occ);
     let is_sr = mb_is_sr_mode(opt, qlen as i32);
@@ -2105,11 +2110,11 @@ pub fn mb_map(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     qlen: i32,
-    seq0: &str,
+    seq0: &[u8],
     mt0: i32,
     n_hit_: &mut i32,
     b0: Option<&mut mb_tbuf_t>,
-    qname: Option<&str>,
+    qname: Option<&[u8]>,
 ) -> Vec<mb_hit_t> {
     try_mb_map(opt, idx, qlen, seq0, mt0, n_hit_, b0, qname).unwrap_or_default()
 }
@@ -2119,17 +2124,16 @@ pub fn try_mb_map(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     qlen: i32,
-    seq0: &str,
+    seq0: &[u8],
     mt0: i32,
     n_hit_: &mut i32,
     b0: Option<&mut mb_tbuf_t>,
-    qname: Option<&str>,
+    qname: Option<&[u8]>,
 ) -> io::Result<Vec<mb_hit_t>> {
     *n_hit_ = 0;
     opt.validate_mapping_options()?;
     validate_mapping_index(idx)?;
     let seq_bytes = seq0
-        .as_bytes()
         .get(..qlen as usize)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid query length"))?;
     let mt = if mt0 == 0 {
@@ -2209,10 +2213,10 @@ pub fn mb_map_batch(
     idx: &mb_idx_t,
     n_seq: i32,
     qlen: &[i32],
-    seq: &[&str],
+    seq: &[&[u8]],
     n_hit: &mut [i32],
     b0: Option<&mut mb_tbuf_t>,
-    qname: Option<&[&str]>,
+    qname: Option<&[&[u8]]>,
 ) -> Vec<Vec<mb_hit_t>> {
     try_mb_map_batch(opt, idx, n_seq, qlen, seq, n_hit, b0, qname).unwrap_or_default()
 }
@@ -2223,10 +2227,10 @@ pub fn try_mb_map_batch(
     idx: &mb_idx_t,
     n_seq: i32,
     qlen: &[i32],
-    seq: &[&str],
+    seq: &[&[u8]],
     n_hit: &mut [i32],
     b0: Option<&mut mb_tbuf_t>,
-    qname: Option<&[&str]>,
+    qname: Option<&[&[u8]]>,
 ) -> io::Result<Vec<Vec<mb_hit_t>>> {
     if n_seq < 0 || n_seq as usize > qlen.len().min(seq.len()).min(n_hit.len()) {
         return Err(io::Error::new(
@@ -2283,7 +2287,7 @@ pub fn try_mb_map_batch(
                 } else {
                     l2b_meth_t::L2B_METH_G2A
                 };
-                let query = &seq[idx_k].as_bytes()[..qlen[idx_k] as usize];
+                let query = &seq[idx_k][..qlen[idx_k] as usize];
                 seq4[k].clear();
                 seq4[k].extend(query.iter().map(|&c| KOM_NT4_TABLE[c as usize]));
                 if mt != l2b_meth_t::L2B_METH_NONE {

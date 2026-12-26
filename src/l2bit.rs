@@ -21,8 +21,8 @@ pub enum l2b_meth_t {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct l2b_ctg_t {
-    pub name: String,
-    pub comm: Option<String>,
+    pub name: Vec<u8>,
+    pub comm: Option<Vec<u8>>,
     pub len: u64,
     pub off: u64,
 }
@@ -357,20 +357,14 @@ pub fn l2b_add_seq(
     l2b: &mut l2b_t,
     len: u64,
     seq: &[u8],
-    name: &str,
-    comm: Option<&str>,
+    name: &(impl AsRef<[u8]> + ?Sized),
+    comm: Option<&[u8]>,
     rng: &mut u64,
 ) {
     let off = l2b.tot_len;
-    let name_end = name
-        .as_bytes()
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(name.len());
-    let comm_end = comm.map(|s| s.as_bytes().iter().position(|&b| b == 0).unwrap_or(s.len()));
     l2b.ctg.push(l2b_ctg_t {
-        name: name[..name_end].to_string(),
-        comm: comm.zip(comm_end).map(|(s, end)| s[..end].to_string()),
+        name: c_string_prefix(name.as_ref()).to_vec(),
+        comm: comm.map(|s| c_string_prefix(s).to_vec()),
         len,
         off: l2b.tot_len,
     });
@@ -438,16 +432,7 @@ fn l2b_add_seq_bytes(
     comm: Option<&[u8]>,
     rng: &mut u64,
 ) {
-    let name_lossy = String::from_utf8_lossy(name);
-    let comm_lossy = comm.map(String::from_utf8_lossy);
-    l2b_add_seq(
-        l2b,
-        len,
-        seq,
-        name_lossy.as_ref(),
-        comm_lossy.as_deref(),
-        rng,
-    );
+    l2b_add_seq(l2b, len, seq, name, comm, rng);
 }
 
 /// Original C static function `l2b_collate_str` from `minibwa/l2bit.c:145`.
@@ -456,12 +441,10 @@ pub fn l2b_collate_str(l2b: &mut l2b_t) {
         return;
     }
     for ctg in &l2b.ctg {
-        l2b.cat_name
-            .extend_from_slice(c_string_prefix(ctg.name.as_bytes()));
+        l2b.cat_name.extend_from_slice(c_string_prefix(&ctg.name));
         l2b.cat_name.push(0);
         if let Some(comm) = &ctg.comm {
-            l2b.cat_comm
-                .extend_from_slice(c_string_prefix(comm.as_bytes()));
+            l2b.cat_comm.extend_from_slice(c_string_prefix(comm));
         }
         l2b.cat_comm.push(0);
     }
@@ -519,8 +502,8 @@ fn c_path<P: AsRef<Path>>(path: P) -> PathBuf {
     }
 }
 
-fn c_str_len(s: &str) -> usize {
-    c_string_prefix(s.as_bytes()).len()
+fn c_str_len(s: &[u8]) -> usize {
+    c_string_prefix(s).len()
 }
 
 fn strip_line_ending(mut line: Vec<u8>) -> Vec<u8> {
@@ -738,12 +721,12 @@ pub fn try_l2b_save<P: AsRef<Path>>(fn_: P, l2b: &l2b_t) -> io::Result<()> {
         fp.write_all(&l2b.cat_comm)?;
     } else {
         for ctg in &l2b.ctg {
-            fp.write_all(c_string_prefix(ctg.name.as_bytes()))?;
+            fp.write_all(c_string_prefix(&ctg.name))?;
             fp.write_all(&[0])?;
         }
         for ctg in &l2b.ctg {
             if let Some(comm) = &ctg.comm {
-                fp.write_all(c_string_prefix(comm.as_bytes()))?;
+                fp.write_all(c_string_prefix(comm))?;
             }
             fp.write_all(&[0])?;
         }
@@ -829,8 +812,8 @@ fn read_l2b_names(l2b: &mut l2b_t) -> Option<()> {
     for ctg in &mut l2b.ctg {
         let name = names.next()?.strip_suffix(&[0])?;
         let comment = comments.next()?.strip_suffix(&[0])?;
-        ctg.name = String::from_utf8_lossy(name).into_owned();
-        ctg.comm = (!comment.is_empty()).then(|| String::from_utf8_lossy(comment).into_owned());
+        ctg.name = name.to_vec();
+        ctg.comm = (!comment.is_empty()).then(|| comment.to_vec());
     }
     if names.next().is_some() || comments.next().is_some() {
         return None;
@@ -983,7 +966,7 @@ pub fn l2b_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<l2b_t> {
             let len = u64::from_le_bytes(bytes[off_bytes..off_bytes + 8].try_into().unwrap());
             off_bytes += 8;
             l2b.ctg.push(l2b_ctg_t {
-                name: String::new(),
+                name: Vec::new(),
                 comm: None,
                 len,
                 off: ctg_off,
@@ -1192,7 +1175,7 @@ mod tests {
     fn load_real_chrM_l2b_and_get_reference_prefix() {
         let l2b = l2b_load("minibwa/chrM-human.l2b").expect("load chrM-human.l2b");
         assert_eq!(l2b.n_ctg, 1);
-        assert_eq!(l2b.ctg[0].name, "chrM");
+        assert_eq!(l2b.ctg[0].name, b"chrM");
         assert_eq!(l2b.tot_len, l2b.ctg[0].len);
 
         let mut seq = vec![0u8; 32];
@@ -1403,7 +1386,7 @@ mod tests {
         let mut seq = b"ACGTAC".to_vec();
         let mut rng = 11;
         l2b_format_seq(seq.len() as u64, &mut seq, &mut rng);
-        l2b_add_seq(&mut l2b, seq.len() as u64, &seq, "s", Some("c"), &mut rng);
+        l2b_add_seq(&mut l2b, seq.len() as u64, &seq, "s", Some(b"c"), &mut rng);
         l2b_collate_str(&mut l2b);
 
         assert!(try_l2b_save("/dev/full", &l2b).is_err());
@@ -1431,6 +1414,25 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_contig_names_and_comments_are_kept_raw() {
+        let dir =
+            std::env::temp_dir().join(format!("minibwa-rs-l2b-raw-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fasta = dir.join("ref.fa");
+        std::fs::write(&fasta, b">chr\xe9 c\xffmm\nACGT\n").expect("write FASTA");
+        let l2b = l2b_import(&fasta, 11).expect("import FASTA");
+        assert_eq!(l2b.ctg[0].name, b"chr\xe9");
+        assert_eq!(l2b.ctg[0].comm.as_deref(), Some(&b"c\xffmm"[..]));
+
+        let saved = dir.join("ref.l2b");
+        assert_eq!(l2b_save(&saved, &l2b), 0);
+        let loaded = l2b_load(&saved).expect("reload l2b");
+        assert_eq!(loaded.ctg[0].name, b"chr\xe9");
+        assert_eq!(loaded.ctg[0].comm.as_deref(), Some(&b"c\xffmm"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_accepts_fastq_and_preserves_non_newline_sequence_bytes() {
         let path =
             std::env::temp_dir().join(format!("minibwa-rs-l2b-fastq-{}.fq", std::process::id()));
@@ -1439,8 +1441,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(l2b.n_ctg, 1);
-        assert_eq!(l2b.ctg[0].name, "ctg");
-        assert_eq!(l2b.ctg[0].comm.as_deref(), Some("comment"));
+        assert_eq!(l2b.ctg[0].name, b"ctg");
+        assert_eq!(l2b.ctg[0].comm.as_deref(), Some(&b"comment"[..]));
         assert_eq!(l2b.ctg[0].len, 5);
         assert_eq!(l2b.cat_name, b"ctg\0");
         assert_eq!(l2b.cat_comm, b"comment\0");
@@ -1524,8 +1526,8 @@ mod tests {
         assert_eq!(l2b.n_ctg, 1);
         assert_eq!(l2b.cat_name, b"ctg\x01raw\0");
         assert_eq!(l2b.cat_comm, b"comment\0");
-        assert_eq!(l2b.ctg[0].name, "ctg\u{1}raw");
-        assert_eq!(l2b.ctg[0].comm.as_deref(), Some("comment"));
+        assert_eq!(l2b.ctg[0].name, b"ctg\x01raw");
+        assert_eq!(l2b.ctg[0].comm.as_deref(), Some(&b"comment"[..]));
     }
 
     #[test]
@@ -1543,11 +1545,11 @@ mod tests {
             seq.len() as u64,
             &seq,
             "ctg\0hidden",
-            Some("comment\0hidden"),
+            Some(&b"comment\0hidden"[..]),
             &mut rng,
         );
-        assert_eq!(l2b.ctg[0].name, "ctg");
-        assert_eq!(l2b.ctg[0].comm.as_deref(), Some("comment"));
+        assert_eq!(l2b.ctg[0].name, b"ctg");
+        assert_eq!(l2b.ctg[0].comm.as_deref(), Some(&b"comment"[..]));
         l2b_collate_str(&mut l2b);
         assert_eq!(l2b.cat_name, b"ctg\0");
         assert_eq!(l2b.cat_comm, b"comment\0");
@@ -1555,14 +1557,14 @@ mod tests {
         let mut manual = l2b.clone();
         manual.cat_name.clear();
         manual.cat_comm.clear();
-        manual.ctg[0].name = "ctg\0hidden".to_string();
-        manual.ctg[0].comm = Some("comment\0hidden".to_string());
+        manual.ctg[0].name = b"ctg\0hidden".to_vec();
+        manual.ctg[0].comm = Some(b"comment\0hidden".to_vec());
         assert_eq!(l2b_save(&saved, &manual), 0);
         let loaded = l2b_load(&saved).expect("reload manual l2b");
         assert_eq!(loaded.cat_name, b"ctg\0");
         assert_eq!(loaded.cat_comm, b"comment\0");
-        assert_eq!(loaded.ctg[0].name, "ctg");
-        assert_eq!(loaded.ctg[0].comm.as_deref(), Some("comment"));
+        assert_eq!(loaded.ctg[0].name, b"ctg");
+        assert_eq!(loaded.ctg[0].comm.as_deref(), Some(&b"comment"[..]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

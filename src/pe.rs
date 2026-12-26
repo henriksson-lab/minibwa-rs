@@ -1449,7 +1449,7 @@ pub fn mb_matesw(
     pes: &[mb_pestat_t; 4],
     paux0: &mb_pairaux_t,
     qlen: [i32; 2],
-    qseq: [&str; 2],
+    qseq: [&[u8]; 2],
     is_meth: i32,
 ) -> i32 {
     let unpaired_penalty = i64::from(opt.pen_unpair) * i64::from(opt.a);
@@ -1526,7 +1526,7 @@ pub fn mb_matesw(
         ],
     ];
     for r in 0..2usize {
-        let bases = qseq[r].as_bytes();
+        let bases = qseq[r];
         let len = qlen[r].max(0) as usize;
         qs[r][0].resize(len, 0);
         qs[r][1].resize(len, 0);
@@ -1642,7 +1642,7 @@ pub fn mb_pair(
     hit: &mut [Vec<mb_hit_t>; 2],
     pes: &[mb_pestat_t; 4],
     qlen: [i32; 2],
-    qseq: [&str; 2],
+    qseq: [&[u8]; 2],
 ) {
     const PE_BONUS: i32 = 4;
     let is_meth = ((opt.flag & MB_F_METH) != 0) as i32;
@@ -2080,7 +2080,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![crate::l2bit::l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 len: 2000,
                 off: 0,
                 comm: None,
@@ -2156,7 +2156,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![crate::l2bit::l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 len: 2000,
                 off: 0,
                 comm: None,
@@ -2234,7 +2234,7 @@ mod tests {
             &mut hit,
             &pes,
             [12, 12],
-            ["ACGTACGTACGT", "TGCATGCATGCA"],
+            [b"ACGTACGTACGT", b"TGCATGCATGCA"],
         );
     }
 
@@ -2243,7 +2243,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![crate::l2bit::l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 len: 2000,
                 off: 0,
                 comm: None,
@@ -2348,7 +2348,7 @@ mod tests {
             &mut hit,
             &pes,
             [12, 12],
-            ["ACGTACGTACGT", "TGCATGCATGCA"],
+            [b"ACGTACGTACGT", b"TGCATGCATGCA"],
         );
         assert_eq!(hit[0][0].parent, 42);
         assert_eq!(hit[0][2].parent, 42);
@@ -2363,7 +2363,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![crate::l2bit::l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 len: 2000,
                 off: 0,
                 comm: None,
@@ -2478,7 +2478,7 @@ mod tests {
             &mut hit,
             &pes,
             [50, 50],
-            ["ACGT", "TGCA"],
+            [b"ACGT", b"TGCA"],
         );
 
         assert!(hit[0][0].mapq < 60);
@@ -2757,7 +2757,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![crate::l2bit::l2b_ctg_t {
-                name: "ctg".into(),
+                name: b"ctg"[..].into(),
                 len: 1000,
                 off: 0,
                 comm: None,
@@ -2814,7 +2814,7 @@ mod tests {
             &pes,
             &paux,
             [12, 12],
-            ["ACGTACGTACGT", "TGCATGCATGCA"],
+            [b"ACGTACGTACGT", b"TGCATGCATGCA"],
             0,
         );
     }

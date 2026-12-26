@@ -3794,3 +3794,131 @@ fn cli_map_zero_insert_std_scores_like_std_one() {
         .count();
     assert!(proper > 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_non_utf8_bytes_flow_through_like_original() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+    let dir = std::env::temp_dir().join(format!("minibwa-rs-cli-non-utf8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut x = 12345u32;
+    let reference = (0..3000)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            b"ACGT"[(x >> 16) as usize & 3]
+        })
+        .collect::<Vec<_>>();
+    let mut fasta = b">chr\xe9 comm\xff\n".to_vec();
+    fasta.extend_from_slice(&reference);
+    fasta.push(b'\n');
+    let ref_path = dir.join("ref.fa");
+    std::fs::write(&ref_path, &fasta).unwrap();
+    let prefix = dir.join("ref");
+    let status = Command::new(rust_bin)
+        .arg("index")
+        .arg(&ref_path)
+        .arg(&prefix)
+        .output()
+        .unwrap()
+        .status;
+    assert!(status.success());
+
+    // A 0xFF base and raw read names; the final lone CR is part of the sequence.
+    let mut fwd = reference[500..600].to_vec();
+    fwd[40] = 0xff;
+    let mut reads = b"@r\xe9ad c\xff\n".to_vec();
+    reads.extend_from_slice(&fwd);
+    reads.extend_from_slice(b"\n+\n");
+    reads.extend_from_slice(&[b'I'; 100]);
+    reads.extend_from_slice(b"\n>tail\xfe\n");
+    reads.extend_from_slice(&reference[1000..1080]);
+    reads.extend_from_slice(b"\n\r");
+    let reads_path = dir.join("reads.fx");
+    std::fs::write(&reads_path, &reads).unwrap();
+    let hdr_path = dir.join("hdr.txt");
+    std::fs::write(&hdr_path, b"@CO\tc\xe9\r\r\n@CO\tlast\r").unwrap();
+
+    for command in ["map", "mem"] {
+        let args = vec![
+            OsString::from(command),
+            OsString::from("-R"),
+            OsString::from_vec(b"@RG\\tID:g\xe9\\tSM:s".to_vec()),
+            OsString::from("-H"),
+            hdr_path.clone().into_os_string(),
+            prefix.clone().into_os_string(),
+            reads_path.clone().into_os_string(),
+        ];
+        let rust = Command::new(rust_bin).args(&args).output().unwrap();
+        let original = Command::new(original_bin).args(&args).output().unwrap();
+        assert_eq!(rust.status.code(), Some(0), "{command}");
+        assert_eq!(rust.status.code(), original.status.code(), "{command}");
+        // Upstream ends MD with a letter after a final mismatch (UPSTREAM_BUGS.md A7).
+        assert_eq!(rust.stdout, fix_upstream_md(&original.stdout), "{command} stdout");
+        let stdout = &rust.stdout;
+        for needle in [
+            &b"@SQ\tSN:chr\xe9\t"[..],
+            b"@RG\tID:g\xe9\tSM:s\n",
+            b"@CO\tc\xe9\r\n",
+            b"r\xe9ad\t0\tchr\xe9\t",
+            b"RG:Z:g\xe9",
+            b"tail\xfe\t",
+        ] {
+            assert!(
+                stdout.windows(needle.len()).any(|w| w == needle),
+                "{command}: missing {:?}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+        assert!(stdout
+            .windows(101)
+            .any(|w| w[..100] == fwd[..] && w[100] == b'\t'));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_map_accepts_non_utf8_file_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let dir = std::env::temp_dir().join(format!("minibwa-rs-cli-raw-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let reads = dir.join(OsStr::from_bytes(b"reads\xe9.fa"));
+    let out = dir.join(OsStr::from_bytes(b"out\xfe.sam"));
+    match std::fs::write(
+        &reads,
+        b">r\nGATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT\n",
+    ) {
+        Ok(()) => {}
+        // macOS APFS refuses file names that are not valid UTF-8.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("skipping: the file system rejects non-UTF-8 file names ({error})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        Err(error) => panic!("write reads: {error}"),
+    }
+    let index = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/chrM-human");
+    let result = Command::new(rust_bin)
+        .args([
+            OsStr::new("map"),
+            OsStr::new("-o"),
+            out.as_os_str(),
+            OsStr::new(index),
+        ])
+        .arg(&reads)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(0));
+    let sam = std::fs::read(&out).unwrap();
+    let needle = b"\nr\t0\tchrM\t1\t";
+    assert!(sam.windows(needle.len()).any(|w| w == needle));
+    let _ = std::fs::remove_dir_all(&dir);
+}

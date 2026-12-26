@@ -13,9 +13,17 @@ pub const MB_DBG_AN_POS: i32 = 0x20;
 /// Original C global variable `kom_dbg_flag` from `minibwa/kommon.c:7`.
 pub static KOM_DBG_FLAG: AtomicI32 = AtomicI32::new(0);
 
-pub fn mb_cstr_prefix(s: &str) -> &str {
-    let end = s.as_bytes().iter().position(|&c| c == 0).unwrap_or(s.len());
+/// The bytes of `s` up to its first NUL, as C `%s` would print them.
+pub fn mb_cstr_bytes<S: AsRef<[u8]> + ?Sized>(s: &S) -> &[u8] {
+    let s = s.as_ref();
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
     &s[..end]
+}
+
+/// Text form of [`mb_cstr_bytes`] for debug and diagnostic messages; bytes
+/// that are not valid UTF-8 are shown as U+FFFD.
+pub fn mb_cstr_prefix<S: AsRef<[u8]> + ?Sized>(s: &S) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(mb_cstr_bytes(s))
 }
 
 /// Fast log2 approximation (from minimap2).
@@ -44,9 +52,9 @@ pub fn mb_hash64(mut x: u64) -> u64 {
 }
 
 /// Original C static function `mb_hash_str` from `minibwa/mbpriv.h:120`.
-pub fn mb_hash_str(s: &str) -> u32 {
+pub fn mb_hash_str<S: AsRef<[u8]> + ?Sized>(s: &S) -> u32 {
     let mut h = 2166136261u32;
-    for &c in s.as_bytes() {
+    for &c in s.as_ref() {
         if c == 0 {
             break;
         }

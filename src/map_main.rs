@@ -1,14 +1,15 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
 use crate::bseq::{
-    mb_bseq1_t, mb_bseq_file_t, mb_qname_same, try_mb_bseq_open, try_mb_bseq_read,
+    mb_bseq1_t, mb_bseq_file_t, mb_qname_same, try_mb_bseq_open_bytes, try_mb_bseq_read,
     try_mb_bseq_read_frag,
 };
 use crate::bwt::mb_sai_v;
 use crate::diag::{diagln, Diag, LEVEL_ALWAYS, LEVEL_ERROR, LEVEL_MESSAGE, LEVEL_WARNING};
 use crate::format::{mb_escape, mb_fmt_sam_hdr_with_rg, mb_format_with_rg};
 use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
-use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
+use crate::ketopt::{ketopt, ketopt_t, ko_longopt_t};
+use crate::kommon::c_bytes_path;
 use crate::kommon::{
     kom_atof, kom_atoi, kom_parse_num, kom_strtod, kom_percent_cpu, kom_realtime, kom_strtol, kstring_t,
     KOM_NT4_TABLE,
@@ -45,6 +46,14 @@ fn c_strerror(errno: i32) -> String {
         .to_string()
 }
 
+fn c_bytes(s: &[u8]) -> &[u8] {
+    &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
+}
+
+fn string_args_to_bytes(argv: &[String]) -> Vec<Vec<u8>> {
+    argv.iter().map(|arg| arg.as_bytes().to_vec()).collect()
+}
+
 fn c_str(s: &str) -> &str {
     let end = s.as_bytes().iter().position(|&c| c == 0).unwrap_or(s.len());
     &s[..end]
@@ -56,16 +65,19 @@ fn c_str_eq(s: &str, expected: &str) -> bool {
 
 #[derive(Clone, Copy)]
 struct MappingHeader<'a> {
-    text: Option<&'a str>,
-    read_group: Option<&'a str>,
+    text: Option<&'a [u8]>,
+    read_group: Option<&'a [u8]>,
 }
 
 impl<'a> MappingHeader<'a> {
-    fn from_text(text: Option<&'a str>) -> Self {
+    fn from_text(text: Option<&'a [u8]>) -> Self {
         let read_group = text.and_then(|text| {
-            let mut groups = text.lines().filter_map(|line| {
-                let fields = line.strip_prefix("@RG\t")?;
-                fields.split('\t').find_map(|field| field.strip_prefix("ID:"))
+            let mut groups = text.split(|&c| c == b'\n').filter_map(|line| {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let fields = line.strip_prefix(b"@RG\t")?;
+                fields
+                    .split(|&c| c == b'\t')
+                    .find_map(|field| field.strip_prefix(b"ID:"))
             });
             let id = groups.next()?;
             (groups.next().is_none() && !id.is_empty()).then_some(id)
@@ -273,9 +285,9 @@ fn worker_for_se_batch_collect_view(
                 let range_st = buf.len();
                 buf.extend(
                     t.seq
-                        .bytes()
+                        .iter()
                         .take(t.l_seq as usize)
-                        .map(|c| KOM_NT4_TABLE[c as usize]),
+                        .map(|&c| KOM_NT4_TABLE[c as usize]),
                 );
                 if idx.is_meth != 0 {
                     if (j & 1) == 0 {
@@ -565,7 +577,10 @@ fn read_mapping_step<'a>(
             if i - j > 2 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("query '{}' has more than two segments", s.seq[j].name),
+                    format!(
+                        "query '{}' has more than two segments",
+                        String::from_utf8_lossy(&s.seq[j].name)
+                    ),
                 ));
             }
             s.seg_cnt[s.n_frag as usize] = (i - j) as i32;
@@ -588,8 +603,8 @@ fn read_mapping_step<'a>(
             let l1 = s.seq[j1].name.len();
             if l0 >= 3
                 && l0 == l1
-                && s.seq[j0].name.as_bytes()[l0 - 1] != s.seq[j1].name.as_bytes()[l1 - 1]
-                && s.seq[j0].name.as_bytes()[l0 - 2] == b'/'
+                && s.seq[j0].name[l0 - 1] != s.seq[j1].name[l1 - 1]
+                && s.seq[j0].name[l0 - 2] == b'/'
             {
                 s.seq[j0].name = s.seq[j0].name[..l0 - 2].into();
                 s.seq[j1].name = s.seq[j1].name[..l1 - 2].into();
@@ -620,7 +635,7 @@ fn worker_pipeline<'a, 'w, 'p>(
     p: &mut pipeline_t<'a, 'w, 'p>,
     step: i32,
     input: Option<step_t<'a>>,
-    read_group: Option<&str>,
+    read_group: Option<&[u8]>,
 ) -> io::Result<Option<step_t<'a>>> {
     let opt = p.opt;
     if step == 1 {
@@ -851,7 +866,11 @@ fn worker_pipeline<'a, 'w, 'p>(
 /// Original C static function `mb_open_bseqs` from `minibwa/map-main.c:230`.
 pub fn mb_open_bseqs(n: i32, fn_: &[&str]) -> Option<Vec<mb_bseq_file_t>> {
     let inputs = fn_.get(..n.max(0) as usize)?;
-    match open_bseqs(inputs) {
+    let inputs = inputs
+        .iter()
+        .map(|name| name.as_bytes())
+        .collect::<Vec<_>>();
+    match open_bseqs(&inputs) {
         Ok(files) => Some(files),
         Err(error) => {
             eprintln!("{error}");
@@ -860,7 +879,7 @@ pub fn mb_open_bseqs(n: i32, fn_: &[&str]) -> Option<Vec<mb_bseq_file_t>> {
     }
 }
 
-fn open_bseqs_with_diag(inputs: &[&str], diag: &Diag) -> io::Result<Vec<mb_bseq_file_t>> {
+fn open_bseqs_with_diag(inputs: &[&[u8]], diag: &Diag) -> io::Result<Vec<mb_bseq_file_t>> {
     let mut files = open_bseqs(inputs)?;
     for file in &mut files {
         file.diag = diag.clone();
@@ -868,12 +887,13 @@ fn open_bseqs_with_diag(inputs: &[&str], diag: &Diag) -> io::Result<Vec<mb_bseq_
     Ok(files)
 }
 
-fn open_bseqs(inputs: &[&str]) -> io::Result<Vec<mb_bseq_file_t>> {
+fn open_bseqs(inputs: &[&[u8]]) -> io::Result<Vec<mb_bseq_file_t>> {
     inputs
         .iter()
         .map(|&name| {
-            let name = c_str(name);
-            try_mb_bseq_open(Some(name)).map_err(|error| {
+            let name = c_bytes(name);
+            try_mb_bseq_open_bytes(Some(name)).map_err(|error| {
+                let name = String::from_utf8_lossy(name);
                 let reason = error
                     .raw_os_error()
                     .map(c_strerror)
@@ -896,13 +916,14 @@ pub fn mb_map_file(
     fn_out: Option<&str>,
     hdr: Option<&str>,
 ) -> (i32, String) {
+    let fn_ = fn_.iter().map(|name| name.as_bytes()).collect::<Vec<_>>();
     map_file(
         opt,
         idx,
         n,
-        fn_,
-        fn_out,
-        MappingHeader::from_text(hdr),
+        &fn_,
+        fn_out.map(str::as_bytes),
+        MappingHeader::from_text(hdr.map(str::as_bytes)),
         None,
         &Diag::process(),
     )
@@ -912,8 +933,8 @@ fn map_file(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     n: i32,
-    fn_: &[&str],
-    fn_out: Option<&str>,
+    fn_: &[&[u8]],
+    fn_out: Option<&[u8]>,
     hdr: MappingHeader<'_>,
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
@@ -955,13 +976,14 @@ pub fn mb_map_file_with_pool(
     hdr: Option<&str>,
     worker_pool: Option<&ThreadPool>,
 ) -> (i32, String) {
+    let fn_ = fn_.iter().map(|name| name.as_bytes()).collect::<Vec<_>>();
     map_file_with_pool(
         opt,
         idx,
         n,
-        fn_,
-        fn_out,
-        MappingHeader::from_text(hdr),
+        &fn_,
+        fn_out.map(str::as_bytes),
+        MappingHeader::from_text(hdr.map(str::as_bytes)),
         worker_pool,
         None,
         &Diag::process(),
@@ -972,8 +994,8 @@ fn map_file_with_pool(
     opt: &mb_opt_t,
     idx: &mb_idx_t,
     n: i32,
-    fn_: &[&str],
-    fn_out: Option<&str>,
+    fn_: &[&[u8]],
+    fn_out: Option<&[u8]>,
     hdr: MappingHeader<'_>,
     worker_pool: Option<&ThreadPool>,
     output_writer: Option<&mut dyn Write>,
@@ -986,9 +1008,9 @@ fn map_file_with_pool(
         return (-1, "ERROR: thread count must be positive\n".into());
     }
     let output_file = if let Some(name) = fn_out {
-        let name = c_str(name);
-        if name != "-" {
-            match fs::File::create(name) {
+        let name = c_bytes(name);
+        if name != b"-" {
+            match fs::File::create(crate::kommon::c_bytes_path(name)) {
                 Ok(fp) => Some(BufWriter::with_capacity(1 << 20, fp)),
                 // Upstream fails silently and exits 0 (UPSTREAM_BUGS.md B5).
                 Err(error) => {
@@ -998,7 +1020,10 @@ fn map_file_with_pool(
                         .unwrap_or_else(|| error.to_string());
                     return (
                         -1,
-                        format!("ERROR: failed to open file '{name}' for writing: {reason}\n"),
+                        format!(
+                            "ERROR: failed to open file '{}' for writing: {reason}\n",
+                            String::from_utf8_lossy(name)
+                        ),
                     );
                 }
             }
@@ -1048,7 +1073,11 @@ pub fn try_mb_map_file_write(
         ));
     }
     let diag = Diag::process();
-    let fp = open_bseqs_with_diag(inputs, &diag)?;
+    let inputs = inputs
+        .iter()
+        .map(|name| name.as_bytes())
+        .collect::<Vec<_>>();
+    let fp = open_bseqs_with_diag(&inputs, &diag)?;
     let own_pool = if pool.is_none() {
         build_worker_pool(opt)?
     } else {
@@ -1058,7 +1087,7 @@ pub fn try_mb_map_file_write(
         opt,
         idx,
         fp,
-        MappingHeader::from_text(header),
+        MappingHeader::from_text(header.map(str::as_bytes)),
         pool.or(own_pool.as_ref()),
         Some(writer),
         &diag,
@@ -1093,7 +1122,7 @@ pub fn try_mb_map_batches_write(
         opt,
         idx,
         Vec::new(),
-        MappingHeader::from_text(header),
+        MappingHeader::from_text(header.map(str::as_bytes)),
         pool.or(own_pool.as_ref()),
         Some(writer),
         &Diag::process(),
@@ -1149,10 +1178,10 @@ fn run_map_pipeline_with_source(
     };
     let n_fp = i32::try_from(fp.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many input files"))?;
-    let header_text = header.text.unwrap_or("");
+    let header_text = header.text.unwrap_or_default();
     if let Some(writer) = output_writer.as_mut() {
         if !header_text.is_empty() {
-            writer.write_all(header_text.as_bytes())?;
+            writer.write_all(header_text)?;
         }
     }
     let new_pipeline = |fp, output, output_writer| pipeline_t {
@@ -1170,7 +1199,7 @@ fn run_map_pipeline_with_source(
         diag: diag.clone(),
     };
     let output = if output_writer.is_none() {
-        header_text.to_string()
+        String::from_utf8_lossy(header_text).into_owned()
     } else {
         String::new()
     };
@@ -1258,23 +1287,24 @@ fn run_map_pipeline_with_source(
     Ok(pl.output)
 }
 
-fn mb_insert_hdr(str_: &str) -> String {
-    let str_ = c_str(str_);
-    let bytes = str_.as_bytes();
-    if bytes.first() == Some(&b'@') && bytes.len() > 4 {
-        return format!("{}\n", mb_escape(str_));
+fn mb_insert_hdr(str_: &[u8]) -> Vec<u8> {
+    let str_ = c_bytes(str_);
+    if str_.first() == Some(&b'@') && str_.len() > 4 {
+        let mut out = mb_escape(str_);
+        out.push(b'\n');
+        return out;
     }
-    if bytes.first() == Some(&b'@') {
-        return String::new();
+    if str_.first() == Some(&b'@') {
+        return Vec::new();
     }
 
-    let Ok(fp) = fs::File::open(str_) else {
-        return String::new();
+    let Ok(fp) = fs::File::open(crate::kommon::c_bytes_path(str_)) else {
+        return Vec::new();
     };
     let Ok(mut reader) = open_maybe_gzip(fp, DEFAULT_INPUT_BUFFER) else {
-        return String::new();
+        return Vec::new();
     };
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut line = Vec::new();
     while reader
         .read_until(b'\n', &mut line)
@@ -1282,12 +1312,17 @@ fn mb_insert_hdr(str_: &str) -> String {
         .filter(|&n| n > 0)
         .is_some()
     {
-        while line.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+        // ks_getuntil(KS_SEP_LINE) drops the newline and then at most one CR.
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.len() > 1 && line.last() == Some(&b'\r') {
             line.pop();
         }
         if line.first() == Some(&b'@') && line.len() > 4 && line.get(3) == Some(&b'\t') {
-            out.push_str(&String::from_utf8_lossy(&line));
-            out.push('\n');
+            // Written with "%s\n", so a NUL ends the line early.
+            out.extend_from_slice(c_bytes(&line));
+            out.push(b'\n');
         }
         line.clear();
     }
@@ -1515,11 +1550,11 @@ fn set_ins_size(opt: &mut mb_opt_t, arg: &str) -> Result<(), String> {
 
 /// Original C global function `main_map` from `minibwa/map-main.c:351`.
 pub fn main_map(argv: &[String]) -> (i32, String) {
-    main_map_impl(argv, None, &Diag::process())
+    main_map_impl(&string_args_to_bytes(argv), None, &Diag::process())
 }
 
 fn main_map_impl(
-    argv: &[String],
+    argv: &[Vec<u8>],
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
 ) -> (i32, String) {
@@ -1640,21 +1675,16 @@ fn main_map_impl(
     let mut args = argv.to_vec();
     let mut mo = mb_opt_t::default();
     mb_opt_init(&mut mo);
-    let mut o = KETOPT_INIT.clone();
+    let mut o = ketopt_t::<Vec<u8>>::init();
     loop {
         let c = ketopt(&mut o, argc, &mut args, 1, opt_str, Some(&long_options));
         if c < 0 {
             break;
         }
         if c == 'x' as i32 {
-            if mb_opt_preset(&mut mo, o.arg.as_deref().unwrap_or("")) < 0 {
-                return (
-                    1,
-                    format!(
-                        "[ERROR] unknown preset '{}'\n",
-                        c_str(o.arg.as_deref().unwrap_or(""))
-                    ),
-                );
+            let preset = String::from_utf8_lossy(o.arg.as_deref().unwrap_or_default());
+            if mb_opt_preset(&mut mo, &preset) < 0 {
+                return (1, format!("[ERROR] unknown preset '{}'\n", c_str(&preset)));
             }
         } else if c == ':' as i32 {
             return (1, "[ERROR] missing option argument\n".to_string());
@@ -1664,23 +1694,25 @@ fn main_map_impl(
                 1,
                 format!(
                     "[ERROR] unknown option in \"{}\"\n",
-                    args.get(i).map(|s| c_str(s)).unwrap_or("")
+                    String::from_utf8_lossy(args.get(i).map(|s| c_bytes(s)).unwrap_or_default())
                 ),
             );
         }
     }
-    let mut fn_out: Option<String> = None;
-    let mut rg_line: Option<String> = None;
-    let mut hdr_ins = String::new();
+    let mut fn_out: Option<Vec<u8>> = None;
+    let mut rg_line: Option<Vec<u8>> = None;
+    let mut hdr_ins = Vec::new();
     let mut use_mmap = 0;
     let mut mmap_preload = 1;
-    o = KETOPT_INIT.clone();
+    o = ketopt_t::init();
     loop {
         let c = ketopt(&mut o, argc, &mut args, 1, opt_str, Some(&long_options));
         if c < 0 {
             break;
         }
-        let arg = o.arg.as_deref().unwrap_or("");
+        let arg_bytes = o.arg.as_deref().unwrap_or_default();
+        let arg_text = String::from_utf8_lossy(arg_bytes);
+        let arg: &str = &arg_text;
         if c == 'k' as i32 {
             mo.min_len = c_atoi_i32(arg);
         } else if c == 'c' as i32 {
@@ -1722,13 +1754,13 @@ fn main_map_impl(
         } else if c == 's' as i32 {
             mo.min_dp_max = c_atoi_i32(arg);
         } else if c == 'o' as i32 {
-            fn_out = Some(arg.to_string());
+            fn_out = Some(arg_bytes.to_vec());
         } else if c == 't' as i32 {
             mo.n_thread = c_atoi_i32(arg);
         } else if c == 'R' as i32 {
-            rg_line = Some(arg.to_string());
+            rg_line = Some(arg_bytes.to_vec());
         } else if c == 'H' as i32 {
-            hdr_ins = mb_insert_hdr(arg);
+            hdr_ins = mb_insert_hdr(arg_bytes);
         } else if c == 'I' as i32 {
             if let Err(error) = set_ins_size(&mut mo, arg) {
                 return (1, format!("ERROR: {error}\n"));
@@ -1845,14 +1877,17 @@ fn main_map_impl(
     }
     let is_meth = ((mo.flag & MB_F_METH) != 0) as i32;
     let idx = if use_mmap != 0 {
-        mb_idx_load_mmap(&args[o.ind as usize], is_meth, mmap_preload)
+        mb_idx_load_mmap(&c_bytes_path(&args[o.ind as usize]), is_meth, mmap_preload)
     } else {
-        mb_idx_load(&args[o.ind as usize], is_meth)
+        mb_idx_load(&c_bytes_path(&args[o.ind as usize]), is_meth)
     };
     let Some(idx) = idx else {
         return (
             1,
-            format!("ERROR: failed to load index '{}'\n", args[o.ind as usize]),
+            format!(
+                "ERROR: failed to load index '{}'\n",
+                String::from_utf8_lossy(&args[o.ind as usize])
+            ),
         );
     };
     diagln!(
@@ -1864,11 +1899,11 @@ fn main_map_impl(
     );
     let inputs = args[o.ind as usize + 1..]
         .iter()
-        .map(String::as_str)
+        .map(Vec::as_slice)
         .collect::<Vec<_>>();
     let (hdr_text, read_group) = if (mo.flag & MB_F_PAF) == 0 {
         let mut hdr = kstring_t::default();
-        let argv_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let argv_refs = args.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let read_group = match mb_fmt_sam_hdr_with_rg(
             &mut hdr,
             Some(&idx.l2b),
@@ -1884,15 +1919,15 @@ fn main_map_impl(
         };
         if !hdr_ins.is_empty() {
             hdr.s.truncate(hdr.l);
-            hdr.s.extend_from_slice(hdr_ins.as_bytes());
+            hdr.s.extend_from_slice(&hdr_ins);
             hdr.l = hdr.s.len();
             hdr.m = hdr.s.len();
         }
-        (Some(String::from_utf8_lossy(&hdr.s[..hdr.l]).into_owned()), read_group)
+        (Some(hdr.s[..hdr.l].to_vec()), read_group)
     } else {
         (None, None)
     };
-    let writes_to_stdout = fn_out.as_deref().is_none_or(|name| c_str_eq(name, "-"));
+    let writes_to_stdout = fn_out.as_deref().is_none_or(|name| c_bytes(name) == b"-");
     let (status, body) = map_file(
         &mo,
         &idx,
@@ -2011,30 +2046,32 @@ pub fn usage_mem(to_stdout: bool, opt: &mb_opt_t) -> (i32, String) {
 }
 
 pub fn main_mem(argv: &[String]) -> (i32, String) {
-    main_mem_impl(argv, None, &Diag::process())
+    main_mem_impl(&string_args_to_bytes(argv), None, &Diag::process())
 }
 
 fn main_mem_impl(
-    argv: &[String],
+    argv: &[Vec<u8>],
     output_writer: Option<&mut dyn Write>,
     diag: &Diag,
 ) -> (i32, String) {
     let opt_str = "t:k:w:d:r:y:c:D:W:m:SPA:B:O:E:L:U:x:pR:H:o:j5qK:v:T:h:z:aCVYMuI:";
     let argc = argv.len() as i32;
     let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut mo = mb_opt_t::default();
     mb_opt_init(&mut mo);
     mo.flag |= MB_F_WRITE_MD;
-    let mut fn_out: Option<String> = None;
-    let mut rg_line: Option<String> = None;
-    let mut hdr_ins = String::new();
+    let mut fn_out: Option<Vec<u8>> = None;
+    let mut rg_line: Option<Vec<u8>> = None;
+    let mut hdr_ins = Vec::new();
     loop {
         let c = ketopt(&mut o, argc, &mut args, 1, opt_str, None);
         if c < 0 {
             break;
         }
-        let arg = o.arg.as_deref().unwrap_or("");
+        let arg_bytes = o.arg.as_deref().unwrap_or_default();
+        let arg_text = String::from_utf8_lossy(arg_bytes);
+        let arg: &str = &arg_text;
         if c == 't' as i32 {
             mo.n_thread = c_atoi_i32(arg);
         } else if c == 'k' as i32 {
@@ -2065,11 +2102,11 @@ fn main_mem_impl(
         } else if c == 'z' as i32 {
             mo.out_s = c_atof_f32(arg);
         } else if c == 'R' as i32 {
-            rg_line = Some(arg.to_string());
+            rg_line = Some(arg_bytes.to_vec());
         } else if c == 'H' as i32 {
-            hdr_ins = mb_insert_hdr(arg);
+            hdr_ins = mb_insert_hdr(arg_bytes);
         } else if c == 'o' as i32 {
-            fn_out = Some(arg.to_string());
+            fn_out = Some(arg_bytes.to_vec());
         } else if c == '5' as i32 {
             mo.flag |= MB_F_PRIMARY5;
         } else if c == 'v' as i32 {
@@ -2088,7 +2125,9 @@ fn main_mem_impl(
             // C ignores these and continues; say so instead of staying silent.
             let opt_name = if o.opt == 0 {
                 // A long option: report the argument as given.
-                args.get(o.erri as usize).map_or_else(String::new, |arg| c_str(arg).to_string())
+                args.get(o.erri as usize).map_or_else(String::new, |arg| {
+                    String::from_utf8_lossy(c_bytes(arg)).into_owned()
+                })
             } else {
                 format!("-{}", char::from(o.opt as u8))
             };
@@ -2112,10 +2151,16 @@ fn main_mem_impl(
         return (ret, text);
     }
 
-    let Some(idx) = mb_idx_load(&args[o.ind as usize], ((mo.flag & MB_F_METH) != 0) as i32) else {
+    let Some(idx) = mb_idx_load(
+        &c_bytes_path(&args[o.ind as usize]),
+        ((mo.flag & MB_F_METH) != 0) as i32,
+    ) else {
         return (
             1,
-            format!("ERROR: failed to load index '{}'\n", args[o.ind as usize]),
+            format!(
+                "ERROR: failed to load index '{}'\n",
+                String::from_utf8_lossy(&args[o.ind as usize])
+            ),
         );
     };
     diagln!(
@@ -2126,7 +2171,7 @@ fn main_mem_impl(
         kom_percent_cpu()
     );
     let mut hdr = kstring_t::default();
-    let argv_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let argv_refs = args.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let read_group = match mb_fmt_sam_hdr_with_rg(
         &mut hdr,
         Some(&idx.l2b),
@@ -2142,16 +2187,16 @@ fn main_mem_impl(
     };
     if !hdr_ins.is_empty() {
         hdr.s.truncate(hdr.l);
-        hdr.s.extend_from_slice(hdr_ins.as_bytes());
+        hdr.s.extend_from_slice(&hdr_ins);
         hdr.l = hdr.s.len();
         hdr.m = hdr.s.len();
     }
     let inputs = args[o.ind as usize + 1..]
         .iter()
-        .map(String::as_str)
+        .map(Vec::as_slice)
         .collect::<Vec<_>>();
-    let hdr_text = String::from_utf8_lossy(&hdr.s[..hdr.l]).into_owned();
-    let writes_to_stdout = fn_out.as_deref().is_none_or(|name| c_str_eq(name, "-"));
+    let hdr_text = hdr.s[..hdr.l].to_vec();
+    let writes_to_stdout = fn_out.as_deref().is_none_or(|name| c_bytes(name) == b"-");
     let (status, body) = map_file(
         &mo,
         &idx,
@@ -2159,7 +2204,7 @@ fn main_mem_impl(
         &inputs,
         fn_out.as_deref(),
         MappingHeader {
-            text: Some(&hdr_text),
+            text: Some(&hdr_text[..]),
             read_group: read_group.as_deref(),
         },
         output_writer,
@@ -2182,16 +2227,24 @@ fn main_mem_impl(
 }
 
 pub fn main_map_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
-    main_map_impl(argv, Some(output_writer), &Diag::process())
+    main_map_impl(
+        &string_args_to_bytes(argv),
+        Some(output_writer),
+        &Diag::process(),
+    )
 }
 
 pub fn main_mem_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
-    main_mem_impl(argv, Some(output_writer), &Diag::process())
+    main_mem_impl(
+        &string_args_to_bytes(argv),
+        Some(output_writer),
+        &Diag::process(),
+    )
 }
 
 /// `map` with diagnostics written through `diag`.
 pub(crate) fn main_map_write_diag(
-    argv: &[String],
+    argv: &[Vec<u8>],
     output_writer: &mut dyn Write,
     diag: &Diag,
 ) -> (i32, String) {
@@ -2200,7 +2253,7 @@ pub(crate) fn main_map_write_diag(
 
 /// `mem` with diagnostics written through `diag`. `-v` sets its verbosity.
 pub(crate) fn main_mem_write_diag(
-    argv: &[String],
+    argv: &[Vec<u8>],
     output_writer: &mut dyn Write,
     diag: &Diag,
 ) -> (i32, String) {
@@ -2231,7 +2284,8 @@ mod tests {
 
         let mut expected = Vec::new();
         try_mb_map_file_write(&opt, &idx, &paths, &mut expected, None, Some(&pool)).unwrap();
-        let mut reads = open_bseqs(&paths).unwrap();
+        let path_bytes = paths.iter().map(|path| path.as_bytes()).collect::<Vec<_>>();
+        let mut reads = open_bseqs(&path_bytes).unwrap();
         let mut actual = Vec::new();
         try_mb_map_batches_write(
             &opt,
@@ -2258,7 +2312,7 @@ mod tests {
             || {
                 Ok(vec![mb_bseq1_t {
                     l_seq: 10,
-                    seq: "AC".into(),
+                    seq: b"AC"[..].into(),
                     ..Default::default()
                 }])
             },
@@ -2834,8 +2888,8 @@ mod tests {
         )
         .expect("write header file");
         assert_eq!(
-            mb_insert_hdr(plain.to_string_lossy().as_ref()),
-            "@CO\tplain\n@SQ\tkept\n"
+            mb_insert_hdr(plain.to_string_lossy().as_bytes()),
+            b"@CO\tplain\n@SQ\tkept\n"
         );
 
         let gzip = dir.join("headers.sam.gz");
@@ -2846,8 +2900,30 @@ mod tests {
                 .expect("write gzip header");
             enc.finish().expect("finish gzip header");
         }
-        assert_eq!(mb_insert_hdr(gzip.to_string_lossy().as_ref()), "@CO\tgz\n");
+        assert_eq!(
+            mb_insert_hdr(gzip.to_string_lossy().as_bytes()),
+            b"@CO\tgz\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn insert_hdr_strips_one_carriage_return_and_keeps_raw_bytes() {
+        let dir = std::env::temp_dir().join(format!("minibwa-rs-header-cr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let plain = dir.join("headers.sam");
+        // Like ks_getuntil(KS_SEP_LINE): drop the newline, then at most one CR,
+        // including on a last line without a newline.
+        std::fs::write(&plain, b"@CO\tc\xe9x\r\r\n@CO\tbare\r\n@CO\tlast\r")
+            .expect("write header file");
+        assert_eq!(
+            mb_insert_hdr(plain.to_string_lossy().as_bytes()),
+            b"@CO\tc\xe9x\r\n@CO\tbare\n@CO\tlast\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // An inline header line is escaped and keeps its raw bytes.
+        assert_eq!(mb_insert_hdr(b"@CO\\tx\xe9y"), b"@CO\tx\xe9y\n");
     }
 
     #[test]

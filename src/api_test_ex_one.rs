@@ -28,24 +28,25 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
     };
     let mut out = Vec::new();
     while let Some(s) = fp.read() {
-        let seq = String::from_utf8_lossy(AsRef::<[u8]>::as_ref(&s.seq));
-        let name = String::from_utf8_lossy(AsRef::<[u8]>::as_ref(&s.name));
         let mut n_hit = 0;
         let hit = mb_map(
             &opt,
             &idx,
             s.seq.len() as i32,
-            &seq,
+            &s.seq,
             0,
             &mut n_hit,
             None,
-            Some(&name),
+            Some(&s.name),
         );
         for h in hit.iter().take(n_hit as usize) {
             let strand = if h.rev() != 0 { '-' } else { '+' };
             write_c_bytes(&mut out, &s.name);
             let _ = write!(out, "\t{}\t{}\t{}\t{}\t", s.seq.len(), h.qs, h.qe, strand);
-            write_c_str(&mut out, mb_idx_ctg_name(&idx, h.tid as i32).unwrap_or("*"));
+            write_c_bytes(
+                &mut out,
+                mb_idx_ctg_name(&idx, h.tid as i32).unwrap_or(b"*"),
+            );
             let _ = write!(
                 out,
                 "\t{}\t{}\t{}\t{}\t{}\t{}\tcg:Z:",
@@ -72,10 +73,6 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
 fn write_c_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
     out.extend_from_slice(&bytes[..end]);
-}
-
-fn write_c_str(out: &mut Vec<u8>, text: &str) {
-    write_c_bytes(out, text.as_bytes());
 }
 
 #[cfg(test)]
@@ -123,7 +120,7 @@ mod tests {
     #[test]
     fn api_ex_one_target_name_output_stops_at_nul_like_printf() {
         let mut out = Vec::new();
-        write_c_str(&mut out, "chr\0hidden");
+        write_c_bytes(&mut out, b"chr\0hidden");
         assert_eq!(out, b"chr");
     }
 }

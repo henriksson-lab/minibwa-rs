@@ -1,4 +1,5 @@
 use crate::diag::{Diag, LEVEL_MESSAGE};
+use std::ffi::OsStr;
 use std::io::{self, BufWriter, Write};
 
 fn write_to<W: Write>(writer: &mut W, text: &str) -> io::Result<()> {
@@ -9,13 +10,32 @@ fn write_to<W: Write>(writer: &mut W, text: &str) -> io::Result<()> {
     }
 }
 
-fn c_str(s: &str) -> &str {
-    let len = s.as_bytes().iter().position(|&c| c == 0).unwrap_or(s.len());
+fn c_bytes(s: &[u8]) -> &[u8] {
+    let len = s.iter().position(|&c| c == 0).unwrap_or(s.len());
     &s[..len]
 }
 
-fn c_str_eq(s: &str, expected: &str) -> bool {
-    c_str(s).as_bytes() == expected.as_bytes()
+fn c_str_eq(s: &[u8], expected: &str) -> bool {
+    c_bytes(s) == expected.as_bytes()
+}
+
+/// Arguments for the commands that still take `String` arguments. These
+/// commands reject arguments that are not valid UTF-8.
+fn string_args(argv: &[Vec<u8>], first_index: usize) -> io::Result<Vec<String>> {
+    argv.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            String::from_utf8(arg.clone()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "command-line argument {} is not valid UTF-8",
+                        first_index + index
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 fn write_command_result<W: Write, E: Write>(
@@ -34,22 +54,30 @@ fn write_command_result<W: Write, E: Write>(
 /// Run the minibwa-compatible command-line dispatcher with captured writers.
 ///
 /// `argv` must include the executable name at `argv[0]`, matching
-/// `std::env::args()`. The returned integer is the process status a binary
-/// wrapper should pass to `std::process::exit`.
+/// `std::env::args_os()`. Arguments may be `String`s, `OsString`s or other
+/// OS strings; on Unix their raw bytes are used, so file names and `-R`/`-H`
+/// values that are not valid UTF-8 work as in C. The returned integer is the
+/// process status a binary wrapper should pass to `std::process::exit`.
 ///
 /// Mapping diagnostics, including messages from worker threads, are collected
 /// and written to `stderr` in order when the command finishes. Debug dumps
 /// enabled with `--dbg` and stage timing still go to the process stderr.
-pub fn run_with_writers<W: Write, E: Write>(
-    argv: &[String],
+pub fn run_with_writers<A: AsRef<OsStr>, W: Write, E: Write>(
+    argv: &[A],
     stdout: &mut W,
     stderr: &mut E,
 ) -> io::Result<i32> {
-    run_with_diag(argv, stdout, stderr, &Diag::buffered())
+    run_with_diag(&arg_bytes(argv), stdout, stderr, &Diag::buffered())
+}
+
+fn arg_bytes<A: AsRef<OsStr>>(argv: &[A]) -> Vec<Vec<u8>> {
+    argv.iter()
+        .map(|arg| crate::kommon::os_str_bytes(arg.as_ref()).into_owned())
+        .collect()
 }
 
 fn run_with_diag<W: Write, E: Write>(
-    argv: &[String],
+    argv: &[Vec<u8>],
     stdout: &mut W,
     stderr: &mut E,
     diag: &Diag,
@@ -99,7 +127,7 @@ fn run_with_diag<W: Write, E: Write>(
         0
     } else if c_str_eq(&argv[1], "fastmap") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, out) = crate::fastmap::main_fastmap_write(&argv[1..], &mut buffered_stdout);
+        let (ret, out) = crate::fastmap::main_fastmap_write_bytes(&argv[1..], &mut buffered_stdout);
         buffered_stdout.flush()?;
         if !out.is_empty() && ret == 0 {
             write_to(buffered_stdout.get_mut(), &out)?;
@@ -116,52 +144,55 @@ fn run_with_diag<W: Write, E: Write>(
         writeln!(stdout, "{}", crate::main::MB_VERSION)?;
         0
     } else if c_str_eq(&argv[1], "index") {
-        let (ret, out) = crate::index::main_index(&argv[1..]);
+        let (ret, out) = crate::index::main_index(&string_args(&argv[1..], 1)?);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "fa2bit") {
-        let (ret, out) = crate::index::main_fa2bit(&argv[1..]);
+        let (ret, out) = crate::index::main_fa2bit(&string_args(&argv[1..], 1)?);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "genraw") {
-        let (ret, out) = crate::index::main_genraw(&argv[1..]);
+        let (ret, out) = crate::index::main_genraw(&string_args(&argv[1..], 1)?);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "raw2bwt") {
-        let (ret, out) = crate::index::main_raw2bwt(&argv[1..]);
+        let (ret, out) = crate::index::main_raw2bwt(&string_args(&argv[1..], 1)?);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "genbwt") {
-        let (ret, out) = crate::index::main_genbwt(&argv[1..]);
+        let (ret, out) = crate::index::main_genbwt(&string_args(&argv[1..], 1)?);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "gensa") {
-        let (ret, out) = crate::index::main_gensa(&argv[1..]);
+        let (ret, out) = crate::index::main_gensa(&string_args(&argv[1..], 1)?);
         write_command_result(ret, &out, stdout, stderr)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "getref") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, err) = crate::main::main_getref_write(&argv[1..], &mut buffered_stdout);
+        let (ret, err) = crate::main::main_getref_write_bytes(&argv[1..], &mut buffered_stdout);
         buffered_stdout.flush()?;
         write_to(stderr, &err)?;
         command_ret = Some(ret);
         0
     } else if c_str_eq(&argv[1], "bench") {
         let mut buffered_stdout = BufWriter::with_capacity(1 << 20, stdout);
-        let (ret, out, err) = crate::main::main_bench_write(&argv[1..], &mut buffered_stdout)?;
+        let args = string_args(&argv[1..], 1)?;
+        let (ret, out, err) = crate::main::main_bench_write(&args, &mut buffered_stdout)?;
         write_to(&mut buffered_stdout, &out)?;
         buffered_stdout.flush()?;
         write_to(stderr, &err)?;
         command_ret = Some(ret);
         0
     } else {
-        writeln!(stderr, "ERROR: unknown command '{}'", c_str(&argv[1]))?;
+        write!(stderr, "ERROR: unknown command '")?;
+        stderr.write_all(c_bytes(&argv[1]))?;
+        writeln!(stderr, "'")?;
         1
     };
 
@@ -176,7 +207,8 @@ fn run_with_diag<W: Write, E: Write>(
         writeln!(stderr, "[M::main] Version: {}", crate::main::MB_VERSION)?;
         write!(stderr, "[M::main] CMD:")?;
         for arg in argv {
-            write!(stderr, " {}", c_str(arg))?;
+            stderr.write_all(b" ")?;
+            stderr.write_all(c_bytes(arg))?;
         }
         writeln!(
             stderr,
@@ -191,29 +223,9 @@ fn run_with_diag<W: Write, E: Write>(
     Ok(command_ret.unwrap_or(status))
 }
 
-fn decode_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<Vec<String>> {
-    args.into_iter()
-        .enumerate()
-        .map(|(index, arg)| {
-            arg.into_string().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("command-line argument {index} is not valid UTF-8"),
-                )
-            })
-        })
-        .collect()
-}
-
 /// Run the minibwa-compatible command-line dispatcher with the process arguments.
 pub fn run_from_env() -> i32 {
-    let argv = match decode_args(std::env::args_os()) {
-        Ok(argv) => argv,
-        Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "ERROR: {error}");
-            return 1;
-        }
-    };
+    let argv = arg_bytes(&std::env::args_os().collect::<Vec<_>>());
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     // Mapping workers can write diagnostics to process stderr during dispatch.
@@ -233,10 +245,33 @@ mod tests {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
     #[test]
-    fn non_utf8_argument_returns_invalid_input() {
-        let error =
-            decode_args([OsString::from("minibwa"), OsString::from_vec(vec![0xff])]).unwrap_err();
+    fn non_utf8_arguments_keep_their_bytes() {
+        let argv = [
+            OsString::from("minibwa"),
+            OsString::from_vec(vec![b'x', 0xff]),
+        ];
+        assert_eq!(
+            arg_bytes(&argv),
+            vec![b"minibwa".to_vec(), vec![b'x', 0xff]]
+        );
+    }
+
+    #[test]
+    fn string_only_commands_report_the_non_utf8_argument() {
+        let error = string_args(&[b"index".to_vec(), vec![0xff]], 1).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("argument 1"));
+        assert!(error.to_string().contains("argument 2"));
+    }
+
+    #[test]
+    fn unknown_command_is_echoed_raw() {
+        let argv = [
+            OsString::from("minibwa"),
+            OsString::from_vec(vec![b'z', 0xe9]),
+        ];
+        let mut stderr = Vec::new();
+        let status = run_with_writers(&argv, &mut Vec::new(), &mut stderr).unwrap();
+        assert_eq!(status, 1);
+        assert_eq!(stderr, b"ERROR: unknown command 'z\xe9'\n");
     }
 }
