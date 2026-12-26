@@ -497,7 +497,8 @@ pub fn ksw_extd2_sse(
         let en0 = en;
         st = st / 16 * 16;
         en = (en + 16) / 16 * 16 - 1;
-        let qrr_base = qr_off as i32 + qlen as i32 - 1 - r_i32;
+        // isize: with qr_off + qlen near 2^31 an i32 sum would wrap (C uses pointer arithmetic).
+        let qrr_base = qr_off as isize + qlen as isize - 1 - r_i32 as isize;
 
         let (x1, x21, v1) = if st > 0 {
             if st - 1 >= last_st && st - 1 <= last_en {
@@ -560,7 +561,7 @@ pub fn ksw_extd2_sse(
             let mut score_t = st0;
             while score_t <= en0 {
                 let t_usize = score_t as usize;
-                let q_usize = (qrr_base + score_t) as usize;
+                let q_usize = (qrr_base + score_t as isize) as usize;
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
                     let sq = loadu128_u8_ptr(sf_qr_ptr, t_usize);
@@ -589,7 +590,7 @@ pub fn ksw_extd2_sse(
             }
         } else {
             for t in st0..=en0 {
-                let q_base = (qrr_base + t) as usize;
+                let q_base = (qrr_base + t as isize) as usize;
                 s[t as usize] = mat[sf_qr[t as usize] as usize * m + sf_qr[q_base] as usize] as u8;
             }
         }

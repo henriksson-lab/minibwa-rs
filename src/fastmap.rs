@@ -496,11 +496,9 @@ fn main_fastmap_inner(
     let mut sa = vec![0u64; max_size_out as usize];
     let mut tq = tiny_queue_t::default();
     let mut n_seq = 0;
-    let mut batch = if max_seq > 1 {
-        vec![batch_seq1_t::default(); max_seq as usize]
-    } else {
-        Vec::new()
-    };
+    // Grow as records arrive: C's calloc of `-b` slots costs nothing until used,
+    // while filling `-b` default slots up front would touch ~90 bytes each.
+    let mut batch: Vec<batch_seq1_t> = Vec::new();
     loop {
         let r = match fp.try_read() {
             Ok(Some(record)) => record,
@@ -534,6 +532,9 @@ fn main_fastmap_inner(
                     );
                 }
                 n_seq = 0;
+            }
+            if batch.len() <= n_seq as usize {
+                batch.push(batch_seq1_t::default());
             }
             let slot = &mut batch[n_seq as usize];
             n_seq += 1;

@@ -79,17 +79,22 @@ fn mb_sai_v_grow(v: &mut mb_sai_v) {
 
 #[inline(always)]
 fn mb_sai_v_push_reserved(v: &mut mb_sai_v, x: mb_sai_t) {
+    // `mb_sai_v` has public fields, so `n` need not equal `a.len()`; keep this
+    // safe for any combination (an unchecked write here could overflow the heap).
     if v.n >= v.a.capacity() {
         mb_sai_v_grow(v);
     }
     let n = v.n;
-    unsafe {
-        v.a.as_mut_ptr().add(n).write(x);
-        if n == v.a.len() {
-            v.a.set_len(n + 1);
+    if n < v.a.len() {
+        v.a[n] = x;
+    } else {
+        if n > v.a.len() {
+            v.a.resize(n, mb_sai_t::default());
         }
+        v.a.push(x);
     }
     v.n = n + 1;
+    v.m = v.m.max(v.a.capacity());
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1602,6 +1607,30 @@ pub fn mb_bwt_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<mb_bwt_t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sai_v_push_handles_inconsistent_public_fields() {
+        // n > len with no spare capacity: must not write past the allocation.
+        let mut v = mb_sai_v {
+            n: 100,
+            m: 100,
+            a: Vec::with_capacity(100),
+        };
+        let x = mb_sai_t {
+            x: [1, 2],
+            size: 3,
+            info: 4,
+        };
+        mb_sai_v_push_reserved(&mut v, x);
+        assert_eq!(v.n, 101);
+        assert_eq!(v.a.len(), 101);
+        assert_eq!(v.a[100], x);
+        // n < len overwrites in place.
+        v.n = 5;
+        mb_sai_v_push_reserved(&mut v, x);
+        assert_eq!((v.n, v.a.len(), v.a[5]), (6, 101, x));
+        assert!(v.m >= v.a.capacity());
+    }
 
     #[test]
     fn rank_matches_bruteforce_for_constructed_byte_bwt() {

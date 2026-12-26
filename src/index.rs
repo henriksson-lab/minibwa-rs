@@ -94,18 +94,19 @@ fn usage_bytes((ret, text): (i32, String)) -> (i32, Vec<u8>) {
     (ret, text.into_bytes())
 }
 
-/// Validates `-t`: a non-positive count is an error (as for `map -t`), and a
-/// count above the available parallelism is clamped to it. Upstream passes the
-/// value straight to OpenMP/libsais, so `-t -1` fails inside libsais and a
-/// huge `-t` spawns that many threads; the BWT does not depend on the thread
-/// count, so clamping changes nothing but resource use.
+/// Validates `-t`: 0 means "use the available parallelism" (as libsais/OpenMP
+/// treat 0), a negative count is an error, and a count above the available
+/// parallelism is clamped to it. Upstream passes the value straight to
+/// OpenMP/libsais, so `-t -1` fails inside libsais and a huge `-t` spawns that
+/// many threads; the BWT does not depend on the thread count, so clamping
+/// changes nothing but resource use.
 fn index_thread_count(n_thread: i32) -> Result<i32, IndexError> {
-    if n_thread <= 0 {
+    if n_thread < 0 {
         return Err(index_message(&[b"thread count must be positive"]));
     }
     let max = std::thread::available_parallelism()
         .map_or(1, |n| i32::try_from(n.get()).unwrap_or(i32::MAX));
-    Ok(n_thread.min(max))
+    Ok(if n_thread == 0 { max } else { n_thread.min(max) })
 }
 
 fn sa_sample_shift(sa_bit: i32) -> io::Result<u32> {

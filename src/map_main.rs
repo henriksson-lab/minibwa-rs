@@ -974,8 +974,11 @@ fn build_worker_pool(opt: &mb_opt_t) -> io::Result<Option<ThreadPool>> {
     if opt.n_thread <= 1 {
         return Ok(None);
     }
+    // Cap the pool at the available parallelism: `-t 5000` would otherwise start
+    // 5000 threads. Batching uses `opt.n_thread`, so output does not change.
+    let max = std::thread::available_parallelism().map_or(1, |n| n.get());
     rayon::ThreadPoolBuilder::new()
-        .num_threads(opt.n_thread as usize)
+        .num_threads((opt.n_thread as usize).min(max))
         .build()
         .map(Some)
         .map_err(io::Error::other)

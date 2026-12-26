@@ -2533,7 +2533,7 @@ fn cli_index_thread_count_is_validated_and_clamped() {
     let fasta = dir.join("in.fa");
     std::fs::write(&fasta, b">ctg\nACGTACGTTTGACCAGTACGT\n").unwrap();
     let fasta = fasta.to_string_lossy().into_owned();
-    for t in ["0", "-1"] {
+    for t in ["-1"] {
         let prefix = dir.join(format!("bad{t}")).to_string_lossy().into_owned();
         let out = Command::new(rust_bin)
             .args(["index", "-t", t, &fasta, &prefix])
@@ -2543,9 +2543,10 @@ fn cli_index_thread_count_is_validated_and_clamped() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("thread count must be positive"), "{stderr}");
     }
-    // A huge -t is clamped to the available parallelism; output is unchanged.
+    // -t 0 means "available parallelism" (like libsais/OpenMP) and a huge -t is
+    // clamped to it; output is unchanged.
     let mut outputs = Vec::new();
-    for t in ["1", "100000"] {
+    for t in ["1", "0", "100000"] {
         let prefix = dir.join(format!("t{t}")).to_string_lossy().into_owned();
         let out = Command::new(rust_bin)
             .args(["index", "-t", t, &fasta, &prefix])
@@ -2569,6 +2570,7 @@ fn cli_index_thread_count_is_validated_and_clamped() {
         ));
     }
     assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
     let gen = Command::new(rust_bin)
         .args([
             "genbwt",
