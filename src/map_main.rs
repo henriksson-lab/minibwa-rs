@@ -11,8 +11,8 @@ use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
 use crate::ketopt::{ketopt, ketopt_t, ko_longopt_t};
 use crate::kommon::c_bytes_path;
 use crate::kommon::{
-    kom_atof, kom_atoi, kom_parse_num, kom_strtod, kom_percent_cpu, kom_realtime, kom_strtol, kstring_t,
-    KOM_NT4_TABLE,
+    kom_atof, kom_atoi, kom_parse_num, kom_percent_cpu, kom_realtime, kom_strtod, kom_strtol,
+    kstring_t, KOM_NT4_TABLE,
 };
 use crate::kthread::kt_for_rayon;
 use crate::l2bit::l2b_meth_t;
@@ -22,7 +22,7 @@ use crate::map_algo::{
     mb_tbuf_reset, mb_tbuf_t, validate_mapping_index,
 };
 use crate::mbpriv::{
-    mb_cstr_prefix, KOM_DBG_FLAG, MB_DBG_ALN_PE, MB_DBG_ALN_SEQ, MB_DBG_ANCHOR, MB_DBG_AN_POS,
+    mb_cstr_bytes, KOM_DBG_FLAG, MB_DBG_ALN_PE, MB_DBG_ALN_SEQ, MB_DBG_ANCHOR, MB_DBG_AN_POS,
     MB_DBG_QNAME, MB_DBG_SEED,
 };
 use crate::options::{
@@ -201,7 +201,7 @@ impl PePairOutputs {
         }
         let off = view.seg_off[frag] as usize;
         if (KOM_DBG_FLAG.load(Ordering::Relaxed) & MB_DBG_QNAME) != 0 {
-            eprintln!("QP\t{}\t{}", mb_cstr_prefix(&view.seq[off].name), tid);
+            write_qname_debug(&view.seq[off].name, tid);
         }
         let len = [view.seq[off].l_seq as i32, view.seq[off + 1].l_seq as i32];
         let seq = [&*view.seq[off].seq, &*view.seq[off + 1].seq];
@@ -229,6 +229,22 @@ impl PePairOutputs {
             *self.hit.add(off + 1) = mb_hit_buf_t::from_vec(std::mem::take(&mut hit_pair[1]));
         }
     }
+}
+
+/// The `--dbg-qname` line `QP\t<name>\t<tid>` of `worker_for_pe`. Like C's
+/// `fprintf("%s")`, the name is written as raw bytes up to its first NUL.
+fn qname_debug_line(name: &[u8], tid: i32) -> Vec<u8> {
+    let name = mb_cstr_bytes(name);
+    let mut line = Vec::with_capacity(name.len() + 16);
+    line.extend_from_slice(b"QP\t");
+    line.extend_from_slice(name);
+    line.extend_from_slice(format!("\t{tid}\n").as_bytes());
+    line
+}
+
+fn write_qname_debug(name: &[u8], tid: i32) {
+    // A debug line that cannot be written is dropped, like an unchecked fprintf.
+    let _ = io::stderr().lock().write_all(&qname_debug_line(name, tid));
 }
 
 fn release_step_tbuf(s: &mut step_t<'_>) {
@@ -428,7 +444,7 @@ fn worker_for_pe_collect(
     }
     let off = s.seg_off[frag] as usize;
     if (KOM_DBG_FLAG.load(Ordering::Relaxed) & MB_DBG_QNAME) != 0 {
-        eprintln!("QP\t{}\t{}", mb_cstr_prefix(&s.seq[off].name), tid);
+        write_qname_debug(&s.seq[off].name, tid);
     }
     let len = [s.seq[off].l_seq as i32, s.seq[off + 1].l_seq as i32];
     let seq = [&*s.seq[off].seq, &*s.seq[off + 1].seq];
@@ -458,7 +474,7 @@ fn worker_for_pe(s: &mut step_t<'_>, i: i64, tid: i32) {
     }
     let off = s.seg_off[frag] as usize;
     if (KOM_DBG_FLAG.load(Ordering::Relaxed) & MB_DBG_QNAME) != 0 {
-        eprintln!("QP\t{}\t{}", mb_cstr_prefix(&s.seq[off].name), tid);
+        write_qname_debug(&s.seq[off].name, tid);
     }
     let len = [s.seq[off].l_seq as i32, s.seq[off + 1].l_seq as i32];
     let seq = [&*s.seq[off].seq, &*s.seq[off + 1].seq];
@@ -599,8 +615,9 @@ fn read_mapping_step<'a>(
             }
             let j0 = s.seg_off[i] as usize;
             let j1 = j0 + 1;
-            let l0 = s.seq[j0].name.len();
-            let l1 = s.seq[j1].name.len();
+            // C measures the names with strlen(), so stop at an embedded NUL.
+            let l0 = mb_cstr_bytes(&s.seq[j0].name).len();
+            let l1 = mb_cstr_bytes(&s.seq[j1].name).len();
             if l0 >= 3
                 && l0 == l1
                 && s.seq[j0].name[l0 - 1] != s.seq[j1].name[l1 - 1]
@@ -687,14 +704,7 @@ fn worker_pipeline<'a, 'w, 'p>(
                 s.pes[1].hi = opt.pe_hi;
             } else {
                 pestat(
-                    opt,
-                    s.n_frag,
-                    &s.seg_off,
-                    &s.seg_cnt,
-                    &s.n_hit,
-                    &s.hit,
-                    &mut s.pes,
-                    &p.diag,
+                    opt, s.n_frag, &s.seg_off, &s.seg_cnt, &s.n_hit, &s.hit, &mut s.pes, &p.diag,
                 );
             }
             let _pair_t0 = if crate::stage_time::enabled() {
@@ -1051,9 +1061,7 @@ fn map_file_with_pool(
         }
     };
     let result = match output_file {
-        Some(mut file) => {
-            run_map_pipeline(opt, idx, fp, hdr, worker_pool, Some(&mut file), diag)
-        }
+        Some(mut file) => run_map_pipeline(opt, idx, fp, hdr, worker_pool, Some(&mut file), diag),
         None => run_map_pipeline(opt, idx, fp, hdr, worker_pool, output_writer, diag),
     };
     match result {
@@ -1696,7 +1704,12 @@ fn main_map_impl(
             if mb_opt_preset(&mut mo, &preset) < 0 {
                 return (
                     1,
-                    [&b"[ERROR] unknown preset '"[..], c_bytes(preset_bytes), b"'\n"].concat(),
+                    [
+                        &b"[ERROR] unknown preset '"[..],
+                        c_bytes(preset_bytes),
+                        b"'\n",
+                    ]
+                    .concat(),
                 );
             }
         } else if c == ':' as i32 {
@@ -1964,14 +1977,7 @@ fn main_map_impl(
     if status < 0 {
         return (1, body);
     }
-    (
-        0,
-        if writes_to_stdout {
-            body
-        } else {
-            Vec::new()
-        },
-    )
+    (0, if writes_to_stdout { body } else { Vec::new() })
 }
 
 pub fn usage_mem(to_stdout: bool, opt: &mb_opt_t) -> (i32, String) {
@@ -2236,39 +2242,18 @@ fn main_mem_impl(
     if status < 0 {
         return (1, body);
     }
-    (
-        0,
-        if writes_to_stdout {
-            body
-        } else {
-            Vec::new()
-        },
-    )
+    (0, if writes_to_stdout { body } else { Vec::new() })
 }
 
 /// [`main_map`] writing the mapping output to `output_writer`. Returns the
 /// status and any remaining stdout or stderr text.
-pub fn main_map_write<A: AsRef<[u8]>>(
-    argv: &[A],
-    output_writer: &mut dyn Write,
-) -> (i32, Vec<u8>) {
-    main_map_impl(
-        &args_to_bytes(argv),
-        Some(output_writer),
-        &Diag::process(),
-    )
+pub fn main_map_write<A: AsRef<[u8]>>(argv: &[A], output_writer: &mut dyn Write) -> (i32, Vec<u8>) {
+    main_map_impl(&args_to_bytes(argv), Some(output_writer), &Diag::process())
 }
 
 /// [`main_mem`] writing the mapping output to `output_writer`.
-pub fn main_mem_write<A: AsRef<[u8]>>(
-    argv: &[A],
-    output_writer: &mut dyn Write,
-) -> (i32, Vec<u8>) {
-    main_mem_impl(
-        &args_to_bytes(argv),
-        Some(output_writer),
-        &Diag::process(),
-    )
+pub fn main_mem_write<A: AsRef<[u8]>>(argv: &[A], output_writer: &mut dyn Write) -> (i32, Vec<u8>) {
+    main_mem_impl(&args_to_bytes(argv), Some(output_writer), &Diag::process())
 }
 
 /// `map` with diagnostics written through `diag`.
@@ -2474,10 +2459,8 @@ mod tests {
             }
         }
 
-        let fifo = std::env::temp_dir().join(format!(
-            "minibwa_rs_streaming_{}.fifo",
-            std::process::id()
-        ));
+        let fifo =
+            std::env::temp_dir().join(format!("minibwa_rs_streaming_{}.fifo", std::process::id()));
         let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
@@ -2597,7 +2580,14 @@ mod tests {
         assert_eq!(parse("300,30,600,100"), Ok((300, 30, 600, 100)));
         assert_eq!(parse("300,30"), Ok((300, 30, 420, 180)));
         if cfg!(feature = "validateinput") {
-            for bad in ["300,30,600.5,100", "300x,50", "", "300,", "300,30,600,100,5", "a"] {
+            for bad in [
+                "300,30,600.5,100",
+                "300x,50",
+                "",
+                "300,",
+                "300,30,600,100,5",
+                "a",
+            ] {
                 assert!(parse(bad).is_err(), "{bad}");
             }
         } else {
@@ -3121,6 +3111,78 @@ mod tests {
     }
 
     #[test]
+    fn pair_suffix_trim_stops_at_embedded_nul_like_strlen() {
+        // C measures the names with strlen(): `ab/1\0zz` and `ab/2\0zz` are
+        // trimmed to `ab`, even though the stored names end in `zz`.
+        let mut fa = std::env::temp_dir();
+        fa.push(format!(
+            "minibwa_rs_pair_suffix_nul_{}_{}.fa",
+            std::process::id(),
+            crate::kommon::kom_realtime().to_bits()
+        ));
+        let seq = b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT";
+        let mut data = Vec::new();
+        for name in [&b"ab/1\0zz"[..], &b"ab/2\0zz"[..]] {
+            data.push(b'>');
+            data.extend_from_slice(name);
+            data.push(b'\n');
+            data.extend_from_slice(seq);
+            data.push(b'\n');
+        }
+        std::fs::write(&fa, &data).unwrap();
+        let path = fa.to_string_lossy().into_owned();
+        let args = vec!["map".to_string(), "minibwa/chrM-human".to_string(), path];
+        let (ret, out) = main_map(&args);
+        assert_eq!(ret, 0);
+        let qnames: Vec<&[u8]> = out
+            .split(|&c| c == b'\n')
+            .filter(|l| !l.is_empty() && l[0] != b'@')
+            .map(|l| l.split(|&c| c == b'\t').next().unwrap())
+            .collect();
+        assert_eq!(qnames, vec![&b"ab"[..], &b"ab"[..]]);
+        let _ = std::fs::remove_file(fa);
+    }
+
+    #[test]
+    fn map_and_mem_reject_values_that_crash_upstream() {
+        // UPSTREAM_BUGS D3: C reads out of bounds for these; Rust exits 1.
+        let index = "minibwa/chrM-human";
+        let reads = "minibwa/test/chrM-read_1.fa.gz";
+        for (opt, value, error) in [
+            ("-t", "0", &b"thread count must be positive"[..]),
+            ("-t", "-1", &b"thread count must be positive"[..]),
+            ("-k", "0", &b"invalid minimum seed length"[..]),
+            ("-k", "-3", &b"invalid minimum seed length"[..]),
+        ] {
+            let args = [opt, value, index, reads];
+            for (cmd, (ret, out)) in [
+                ("map", main_map(&[&["map"][..], &args].concat())),
+                ("mem", main_mem(&[&["mem"][..], &args].concat())),
+            ] {
+                assert_eq!(ret, 1, "{cmd} {opt} {value}");
+                assert!(
+                    out.windows(error.len()).any(|w| w == error),
+                    "{cmd} {opt} {value}: {}",
+                    String::from_utf8_lossy(&out)
+                );
+            }
+        }
+        for (cmd, (ret, out)) in [
+            ("map", main_map(&["map", "/nonexistent/idx", reads])),
+            ("mem", main_mem(&["mem", "/nonexistent/idx", reads])),
+        ] {
+            assert_eq!(ret, 1, "{cmd}");
+            assert_eq!(out, b"ERROR: failed to load index '/nonexistent/idx'\n");
+        }
+    }
+
+    #[test]
+    fn qname_debug_line_writes_raw_bytes_up_to_nul() {
+        assert_eq!(qname_debug_line(b"r\xe9ad\0tail", 3), b"QP\tr\xe9ad\t3\n");
+        assert_eq!(qname_debug_line(b"read", 0), b"QP\tread\t0\n");
+    }
+
+    #[test]
     fn main_map_dash_o_nul_suffix_returns_stdout_like_c() {
         let mut fq = std::env::temp_dir();
         fq.push(format!(
@@ -3268,7 +3330,11 @@ mod tests {
         let (ret, out) = main_map(&args);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ret, 0);
-        for needle in [&b"@RG\tID:g\xe9\n"[..], b"\nr\xe9\t0\tchrM\t", b"RG:Z:g\xe9"] {
+        for needle in [
+            &b"@RG\tID:g\xe9\n"[..],
+            b"\nr\xe9\t0\tchrM\t",
+            b"RG:Z:g\xe9",
+        ] {
             assert!(
                 out.windows(needle.len()).any(|w| w == needle),
                 "missing {:?}",

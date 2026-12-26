@@ -461,6 +461,14 @@ fn main_fastmap_inner(
             b"[ERROR] maximum coordinate interval size must be nonnegative\n".to_vec(),
         );
     }
+    // With `-s` below 1, C keeps extending through empty intervals and reads
+    // past the BWT (UPSTREAM_BUGS D3); the results would be meaningless.
+    if min_occ < 1 {
+        return (
+            1,
+            b"[ERROR] minimum interval size must be positive\n".to_vec(),
+        );
+    }
     let prefix = cstr_bytes(&args[o.ind as usize]);
     let Some(idx) = mb_idx_load(&crate::kommon::c_bytes_path(prefix), 0) else {
         return fastmap_message(&[b"[ERROR] failed to load index '", prefix, b"'\n"]);
@@ -641,6 +649,36 @@ mod tests {
     }
 
     #[test]
+    fn fastmap_rejects_nonpositive_min_interval_size() {
+        for value in ["0", "-1"] {
+            let args = ["fastmap", "-s", value, "index", "reads"].map(String::from);
+            let (status, error) = main_fastmap(&args);
+            assert_eq!(status, 1);
+            assert_eq!(error, b"[ERROR] minimum interval size must be positive\n");
+        }
+    }
+
+    #[test]
+    fn fastmap_rejects_negative_coordinate_limit_and_missing_index() {
+        let args = ["fastmap", "-w", "-1", "index", "reads"].map(String::from);
+        assert_eq!(
+            main_fastmap(&args),
+            (
+                1,
+                b"[ERROR] maximum coordinate interval size must be nonnegative\n".to_vec()
+            )
+        );
+        let args = ["fastmap", "/nonexistent/idx", "reads"].map(String::from);
+        assert_eq!(
+            main_fastmap(&args),
+            (
+                1,
+                b"[ERROR] failed to load index '/nonexistent/idx'\n".to_vec()
+            )
+        );
+    }
+
+    #[test]
     fn write_intv_emits_interval_summary_and_size_cutoff() {
         let idx = mb_idx_t {
             is_meth: 0,
@@ -810,7 +848,8 @@ mod tests {
         )
         .unwrap();
         let fa_arg = fa.to_str().unwrap().as_bytes().to_vec();
-        let (ret, out) = main_fastmap(&[b"fastmap".to_vec(), b"minibwa/chrM-human".to_vec(), fa_arg]);
+        let (ret, out) =
+            main_fastmap(&[b"fastmap".to_vec(), b"minibwa/chrM-human".to_vec(), fa_arg]);
         let _ = std::fs::remove_file(&fa);
         assert_eq!(ret, 0);
         assert!(out.starts_with(b"SQ\tr\xe9\t50\n"));

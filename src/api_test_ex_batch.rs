@@ -9,6 +9,10 @@ use crate::options::{mb_opt_init, mb_opt_t, MB_F_PE};
 use std::io::Write;
 
 /// Original C static function `process_batch` from `minibwa/api-test/ex-batch.c:9`.
+///
+/// Returns the output bytes; read and reference names are passed through
+/// unchanged (up to a NUL), as C's `printf("%s")` does. Invalid input gives
+/// empty output; use [`try_process_batch_bytes`] to get the error.
 pub fn process_batch(
     opt: &mb_opt_t,
     idx: &crate::map_algo::mb_idx_t,
@@ -17,11 +21,11 @@ pub fn process_batch(
     qlen: &[i32],
     seq: &[Box<[u8]>],
     name: &[Box<[u8]>],
-) -> String {
-    String::from_utf8_lossy(&process_batch_bytes(opt, idx, tbuf, n_seq, qlen, seq, name))
-        .into_owned()
+) -> Vec<u8> {
+    process_batch_bytes(opt, idx, tbuf, n_seq, qlen, seq, name)
 }
 
+/// Same as [`process_batch`], which now also returns bytes.
 pub fn process_batch_bytes(
     opt: &mb_opt_t,
     idx: &crate::map_algo::mb_idx_t,
@@ -211,6 +215,24 @@ mod tests {
             .windows(b"raw\xff-name\t".len())
             .any(|w| w == b"raw\xff-name\t"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_batch_returns_raw_name_bytes() {
+        let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        opt.flag &= !MB_F_PE;
+        let read = &b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT"[..];
+        let seq: [Box<[u8]>; 1] = [read.into()];
+        let name: [Box<[u8]>; 1] = [b"raw\xff-name"[..].into()];
+        let qlen = [read.len() as i32];
+        let out = process_batch(&opt, &idx, None, 1, &qlen, &seq, &name);
+        assert!(out.starts_with(b"raw\xff-name\t"));
+        assert_eq!(
+            out,
+            process_batch_bytes(&opt, &idx, None, 1, &qlen, &seq, &name)
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use crate::diag::{diagln, Diag, LEVEL_ALWAYS};
 use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
+use crate::mbpriv::mb_cstr_bytes;
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::fs::File;
 use std::io::{self, BufRead, Read};
@@ -280,6 +281,11 @@ pub(crate) fn append_kseq_line(field: &mut Vec<u8>, line: &[u8]) {
 /// consumed with `ks_getc` and the rest with `ks_getuntil2(..., append=1)`.
 /// When that first byte is the last byte of the stream, `ks_getuntil2`
 /// returns early without its trailing-CR trim, so a final lone `\r` is kept.
+///
+/// This matches C for every input length except exact multiples of kseq's
+/// 16 KiB buffer, where C trims that `\r` too: `ks_getuntil2` only sees EOF
+/// after a short read (UPSTREAM_BUGS D5). Rust keeps the size-independent
+/// behaviour.
 pub(crate) fn append_kseq_seq_line(field: &mut Vec<u8>, line: &[u8]) {
     if line.len() == 1 && line[0] != b'\n' {
         field.push(line[0]);
@@ -312,6 +318,9 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
             }
         }
     };
+    // A `>`/`@` with nothing after it starts no record. Like the final lone
+    // `\r` above, C differs only when the input length is an exact multiple of
+    // 16 KiB (UPSTREAM_BUGS D5).
     if header.is_empty() {
         fp.eof = true;
         return Ok(None);
@@ -526,12 +535,12 @@ fn read_chunk<const FALLIBLE: bool>(
     }
     if fp.parse_error && !fp.parse_error_reported && !fp.suppress_parse_warnings {
         if let Some(last) = a.last() {
-            diagln!(
-                fp.diag,
-                LEVEL_ALWAYS,
-                "[WARNING]\u{1b}[1;31m failed to parse the FASTA/FASTQ record next to '{}'. Continue anyway.\u{1b}[0m",
-                String::from_utf8_lossy(&last.name)
-            );
+            // C prints the name with `%s`: raw bytes, up to the first NUL.
+            let mut line =
+                b"[WARNING]\x1b[1;31m failed to parse the FASTA/FASTQ record next to '".to_vec();
+            line.extend_from_slice(mb_cstr_bytes(&last.name));
+            line.extend_from_slice(b"'. Continue anyway.\x1b[0m\n");
+            fp.diag.emit_bytes(LEVEL_ALWAYS, &line);
         } else {
             diagln!(
                 fp.diag,
@@ -688,7 +697,9 @@ mod tests {
     #[test]
     fn final_lone_carriage_return_in_sequence_is_kept_like_kseq() {
         // kseq_read reads the first byte of a sequence line with ks_getc; at
-        // EOF ks_getuntil2 then returns before trimming the CR.
+        // EOF ks_getuntil2 then returns before trimming the CR. This is C's
+        // behaviour except when the input is an exact multiple of 16 KiB,
+        // where C trims the CR (UPSTREAM_BUGS D5); Rust does not copy that.
         let mut reader = open_bseq_reader(Box::new(&b">a\nACGT\n\r"[..])).expect("open fixture");
         let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
         assert_eq!(&*records[0].seq, b"ACGT\r");
@@ -702,6 +713,21 @@ mod tests {
         let mut reader = open_bseq_reader(Box::new(&b">a\nACGT\n\r\n"[..])).expect("open fixture");
         let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
         assert_eq!(&*records[0].seq, b"ACGT");
+    }
+
+    #[test]
+    fn parse_warning_prints_raw_name_bytes_up_to_nul() {
+        // C prints the last good name with `%s`: raw bytes, stopping at NUL.
+        let input = &b"@r\xe9ad\0tail c\nACGTACGTAC\n+\nIIIIIIIIII\n@bad\nACGT\n+\nII\n"[..];
+        let mut reader = open_bseq_reader(Box::new(input)).unwrap();
+        reader.diag = Diag::buffered();
+        let mut n = 0;
+        let records = mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100, &mut n);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            reader.diag.take_buffered(),
+            b"[WARNING]\x1b[1;31m failed to parse the FASTA/FASTQ record next to 'r\xe9ad'. Continue anyway.\x1b[0m\n"
+        );
     }
 
     #[test]

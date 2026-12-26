@@ -83,22 +83,38 @@ impl Diag {
         }
         // Format first: `io::Write::write_fmt` panics if a `Display` impl fails.
         let mut text = String::new();
-        let result = if fmt::write(&mut text, args).is_err() {
-            Err(io::Error::other("failed to format a diagnostic message"))
+        if fmt::write(&mut text, args).is_err() {
+            self.keep_error(io::Error::other("failed to format a diagnostic message"));
         } else {
-            match &self.0.buffer {
-                Some(buffer) => {
-                    let mut buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
-                    buffer.extend_from_slice(text.as_bytes());
-                    Ok(())
-                }
-                None => write_process_stderr(&text),
+            self.write_bytes(text.as_bytes());
+        }
+    }
+
+    /// Write raw `bytes` unchanged if the verbosity is at least `level`, for
+    /// messages that carry input bytes C would print as they are with `%s`.
+    pub(crate) fn emit_bytes(&self, level: i32, bytes: &[u8]) {
+        if self.enabled(level) {
+            self.write_bytes(bytes);
+        }
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) {
+        let result = match &self.0.buffer {
+            Some(buffer) => {
+                let mut buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                buffer.extend_from_slice(bytes);
+                Ok(())
             }
+            None => write_process_stderr(bytes),
         };
         if let Err(error) = result {
-            let mut slot = self.0.error.lock().unwrap_or_else(|e| e.into_inner());
-            slot.get_or_insert(error);
+            self.keep_error(error);
         }
+    }
+
+    fn keep_error(&self, error: io::Error) {
+        let mut slot = self.0.error.lock().unwrap_or_else(|e| e.into_inner());
+        slot.get_or_insert(error);
     }
 
     /// Remove and return the first write failure, if any.
@@ -120,15 +136,15 @@ impl Diag {
 }
 
 #[cfg(not(test))]
-fn write_process_stderr(text: &str) -> io::Result<()> {
+fn write_process_stderr(bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    io::stderr().lock().write_all(text.as_bytes())
+    io::stderr().lock().write_all(bytes)
 }
 
 /// Unit tests use `eprint!` so that libtest captures the messages.
 #[cfg(test)]
-fn write_process_stderr(text: &str) -> io::Result<()> {
-    eprint!("{text}");
+fn write_process_stderr(bytes: &[u8]) -> io::Result<()> {
+    eprint!("{}", String::from_utf8_lossy(bytes));
     Ok(())
 }
 
