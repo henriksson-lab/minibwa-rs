@@ -677,6 +677,10 @@ pub fn mb_insert_dir(h0: &mb_hit_t, h1: &mb_hit_t, dist: &mut i64) -> i32 {
     (((h0.rev() as i32) << 1 | h1.rev() as i32) ^ if p0 < p1 { 0 } else { 3 }) as i32
 }
 
+/// Smallest insert-size standard deviation used for pair scoring. Upstream
+/// allows 0, which makes `mb_pair_score` NaN (UPSTREAM_BUGS.md A5).
+pub const MIN_PE_STD: f64 = 1.0;
+
 /// Original C static function `mb_pair_score` from `minibwa/pe.c:19`.
 pub fn mb_pair_score(h0: &mb_hit_t, h1: &mb_hit_t, pes: &[mb_pestat_t; 4], match_sc: i32) -> f64 {
     const MB_SQRT1_2: f64 = 0.707106781186547524401;
@@ -685,7 +689,11 @@ pub fn mb_pair_score(h0: &mb_hit_t, h1: &mb_hit_t, pes: &[mb_pestat_t; 4], match
     if pes[dir].failed == 0 && dist >= pes[dir].lo as i64 && dist <= pes[dir].hi as i64 {
         let p0 = h0.p.as_ref().expect("mb_pair_score requires h0->p");
         let p1 = h1.p.as_ref().expect("mb_pair_score requires h1->p");
-        let ns = (dist as f64 - pes[dir].avg) / pes[dir].std;
+        // Upstream divides by `std` unguarded; a zero std (`-I avg,0` or a
+        // fixed-length library) gives 0/0 = NaN and a zero pair score.
+        // `mb_pestat` and `-I` already floor std at 1.0; this also covers
+        // API callers that set `pe_std <= 0`. `f64::max` maps NaN to 1.0.
+        let ns = (dist as f64 - pes[dir].avg) / pes[dir].std.max(MIN_PE_STD);
         return p0.dp_max as f64
             + p1.dp_max as f64
             + 0.721 * libm::erfc(ns.abs() * MB_SQRT1_2).mul_add(2.0, 0.0).ln() * match_sc as f64;
@@ -848,6 +856,11 @@ pub(crate) fn pestat<H: AsRef<[mb_hit_t]>>(
                 x += 1;
             }
         }
+        // Intentional divergence: upstream continues with `avg = 0/0` (NaN)
+        // here, producing NaN statistics and garbage bounds. It happens when
+        // no distance lies in [lo, hi], e.g. every distance is 0 (`lo` is
+        // clamped to 1). Treating the orientation as failed is the safe
+        // choice; output is unchanged whenever upstream's statistics are sane.
         if x == 0 {
             r.failed = 1;
             continue;
@@ -861,6 +874,11 @@ pub(crate) fn pestat<H: AsRef<[mb_hit_t]>>(
             }
         }
         r.std = (r.std / x as f64).sqrt();
+        // Upstream keeps std == 0 (p25 == p75, e.g. fixed-length fragments),
+        // which makes every pair score NaN (UPSTREAM_BUGS.md A5).
+        if r.std < MIN_PE_STD {
+            r.std = MIN_PE_STD;
+        }
         let orientation = ["FF", "FR", "RF", "RR"][d];
         diagln!(
             diag,
@@ -936,7 +954,21 @@ pub fn mb_pair_hits(
         let pi_idx = (pi.y >> 2) as usize;
         let hi_tid = hit[pi_read][pi_idx].tid;
         for r in 0..2usize {
-            let dir = (r << 1) | ((pi.y >> 1) as usize & 1);
+            // `pk` (the earlier hit) has strand `r` and is the other read.
+            // Upstream uses the coordinate-ordered direction `r<<1 | rev(pi)`
+            // and scores `mb_pair_score(hk, hi)`, but `mb_pestat` derives the
+            // direction relative to read 0 (`mb_insert_dir(read0, read1)`).
+            // The two agree for FR/RF but not for FF/RR when read 0 is the
+            // later hit, so upstream looks up the wrong `pes[]` entry for
+            // reverse-strand fragments of FF/RR libraries. Use the read-0
+            // relative direction, matching `mb_pestat` and the
+            // `mb_pair_score(read0, read1)` call below.
+            let rev_i = (pi.y >> 1) as usize & 1;
+            let dir = if pi_read == 1 {
+                (r << 1) | rev_i
+            } else {
+                ((rev_i << 1) | r) ^ 3
+            };
             if pes[dir].failed != 0 {
                 continue;
             }
@@ -1294,7 +1326,11 @@ pub fn mb_matesw_core(
         let is_larger = if (dir >> 1) != (dir & 1) {
             (((dir >> 1) as i32) ^ is_rev as i32) != 0
         } else {
-            (((dir >> 1) as i32) ^ r0 ^ h0.rev() as i32) != 0
+            // FF or RR. Upstream uses `dir>>1 ^ r0 ^ h0->rev`, which places
+            // the mate on the opposite side from the one `mb_pestat` measured
+            // (there, FF means read 0 comes first along its strand). Invert it
+            // so rescue searches where the library's mates actually are.
+            (1 ^ ((dir >> 1) as i32) ^ r0 ^ h0.rev() as i32) != 0
         };
         let mut ts = (if is_larger {
             pos5 + pes[dir].lo as i64
@@ -1309,9 +1345,14 @@ pub fn mb_matesw_core(
         if ts < 0 {
             ts = 0;
         }
+        // Upstream compares a negative `te` with the unsigned contig length,
+        // so a window entirely left of the contig start becomes the whole
+        // contig (UPSTREAM_BUGS.md A3). Clamp at 0; the length check below
+        // then skips the empty window.
+        if te < 0 {
+            te = 0;
+        }
         let ctg_len = l2b.ctg[h0.tid as usize].len;
-        // Upstream's unsigned comparison sends a negative end to the
-        // end of the contig, producing a whole-contig rescue window.
         if te as u64 > ctg_len {
             te = ctg_len as i64;
         }
@@ -1380,7 +1421,14 @@ pub fn mb_matesw_core(
                     ht.qs = len - ht.qe;
                     ht.qe = len - qt;
                 }
-                let score = mb_pair_score(h0, &ht, pes, opt.a);
+                // Upstream scores `mb_pair_score(h0, h1)` with `h0` from read
+                // `r0`; order the hits as (read0, read1) so FF/RR use the same
+                // direction convention as `mb_pestat`. FR/RF are unaffected.
+                let score = if r0 == 0 {
+                    mb_pair_score(h0, &ht, pes, opt.a)
+                } else {
+                    mb_pair_score(&ht, h0, pes, opt.a)
+                };
                 h1.a.push(ht);
                 h1.n = h1.a.len() as i32;
                 h1.m = h1.n;
@@ -1563,6 +1611,8 @@ pub fn mb_matesw(
             )
         };
         if let Some(sc) = sc {
+            // `mb_pair_score` never returns NaN (std is floored), and Rust's
+            // float-to-int cast saturates anyway; upstream's cast is UB on NaN.
             let sc = sc as i32;
             if sc > max[r] {
                 max2[r] = max[r];
@@ -2436,7 +2486,7 @@ mod tests {
     }
 
     #[test]
-    fn mate_rescue_preserves_upstreams_negative_window_end() {
+    fn mate_rescue_skips_window_left_of_contig_start() {
         let l2b = crate::l2bit::l2b_load("minibwa/chrM-human.l2b").unwrap();
         let mut opt = mb_opt_t::default();
         crate::options::mb_opt_init(&mut opt);
@@ -2475,8 +2525,205 @@ mod tests {
             0,
             &mut ksw_extz_t::default(),
         );
-        assert_eq!(rescued.a.len(), 1);
-        assert_eq!((rescued.a[0].ts, rescued.a[0].te), (16112, 16263));
+        // The expected window [108-540, 108-260+151) lies left of the contig
+        // start; upstream turns it into the whole contig and rescues the mate
+        // at 16112, far outside the insert-size bounds (UPSTREAM_BUGS.md A3).
+        assert!(rescued.a.is_empty());
+    }
+
+    fn unique_hit(tid: i64, ts: i64, te: i64, rev: u8, hash: u32, dp_max: i32) -> mb_hit_t {
+        let mut h = mb_hit_t {
+            tid,
+            ts,
+            te,
+            id: 0,
+            parent: 0,
+            mapq: 60,
+            hash,
+            p: Some(
+                mb_extra_t {
+                    dp_max,
+                    ..Default::default()
+                }
+                .boxed(),
+            ),
+            ..Default::default()
+        };
+        h.set_rev(rev);
+        h
+    }
+
+    #[test]
+    fn ff_library_pairs_fragments_on_both_strands() {
+        let l2b = l2b_t {
+            n_ctg: 1,
+            ctg: vec![crate::l2bit::l2b_ctg_t {
+                name: "ctg".into(),
+                len: 100_000,
+                off: 0,
+                comm: None,
+            }],
+            ..Default::default()
+        };
+        let mut opt = mb_opt_t::default();
+        crate::options::mb_opt_init(&mut opt);
+        // Simulated FF library: read 0 always precedes read 1 along the
+        // fragment's strand. Forward fragments put read 0 on the left;
+        // reverse-strand fragments put read 0 on the right.
+        let frag = |i: i64, rev: u8| -> [mb_hit_t; 2] {
+            let left = 1000 + i * 1000;
+            let ins = 290 + (i % 5) * 5;
+            let a = unique_hit(0, left, left + 50, rev, 1, 50);
+            let b = unique_hit(0, left + ins - 50, left + ins, rev, 2, 50);
+            if rev == 0 {
+                [a, b]
+            } else {
+                [b, a]
+            }
+        };
+        let mut seg_off = Vec::new();
+        let mut seg_cnt = Vec::new();
+        let mut n_hit = Vec::new();
+        let mut hit = Vec::new();
+        for i in 0..40i64 {
+            let [h0, h1] = frag(i, (i & 1) as u8);
+            seg_off.push((i * 2) as i32);
+            seg_cnt.push(2);
+            n_hit.extend([1, 1]);
+            hit.push(vec![h0]);
+            hit.push(vec![h1]);
+        }
+        let mut pes = [mb_pestat_t::default(); 4];
+        mb_pestat((), &opt, 40, &seg_off, &seg_cnt, &n_hit, &hit, &mut pes);
+        // mb_pestat files both strands under FF.
+        assert_eq!(pes[0].failed, 0);
+        assert_eq!((pes[1].failed, pes[2].failed, pes[3].failed), (1, 1, 1));
+
+        for rev in [0u8, 1] {
+            let [h0, h1] = frag(2, rev);
+            let mut pair = [vec![h0], vec![h1]];
+            let mut ret = mb_pairaux_t::default();
+            mb_pair_hits((), &opt, &l2b, [1, 1], &mut pair, &pes, &mut ret);
+            // Upstream looks up the RR entry for the reverse-strand fragment
+            // and finds no proper pair.
+            assert_eq!(ret.n_pp, 1, "rev={rev}");
+            assert_eq!(ret.i, [0, 0]);
+            assert!(ret.score > 90, "rev={rev} score={}", ret.score);
+            assert_eq!((pair[0][0].proper_pair(), pair[1][0].proper_pair()), (1, 1));
+        }
+
+        // A read-1-first forward fragment is RR, which this library lacks.
+        let [h0, h1] = frag(2, 0);
+        let mut pair = [vec![h1], vec![h0]];
+        let mut ret = mb_pairaux_t::default();
+        mb_pair_hits((), &opt, &l2b, [1, 1], &mut pair, &pes, &mut ret);
+        assert_eq!(ret.n_pp, 0);
+    }
+
+    #[test]
+    fn ff_mate_rescue_searches_downstream_of_read0() {
+        let l2b = crate::l2bit::l2b_load("minibwa/chrM-human.l2b").unwrap();
+        let mut opt = mb_opt_t::default();
+        crate::options::mb_opt_init(&mut opt);
+        let mut pes = [mb_pestat_t {
+            failed: 1,
+            ..Default::default()
+        }; 4];
+        pes[0] = mb_pestat_t {
+            lo: 250,
+            hi: 350,
+            failed: 0,
+            avg: 300.0,
+            std: 10.0,
+        };
+        for (r0, rev) in [(0i32, 0u8), (0, 1), (1, 0), (1, 1)] {
+            // In an FF library read 0 precedes read 1 along the strand, so the
+            // mate lies at larger coordinates exactly when the anchor is read 0
+            // on the forward strand or read 1 on the reverse strand.
+            let mate_larger = (r0 == 0) == (rev == 0);
+            let anchor = mb_hit_t {
+                ts: 5000,
+                te: 5100,
+                flags: mb_hit_t::flags_with(rev, 0, 0, 0, 0, 0, 0, 0, 0),
+                p: Some(
+                    mb_extra_t {
+                        dp_max: 100,
+                        ..Default::default()
+                    }
+                    .boxed(),
+                ),
+                ..Default::default()
+            };
+            let pos5 = if rev != 0 { anchor.te } else { anchor.ts };
+            let mate_pos5 = if mate_larger { pos5 + 300 } else { pos5 - 300 };
+            let (ms, me) = if rev != 0 {
+                (mate_pos5 - 100, mate_pos5)
+            } else {
+                (mate_pos5, mate_pos5 + 100)
+            };
+            let mut fwd = vec![0; 100];
+            l2b_getseq(&l2b, 0, ms, me, &mut fwd);
+            let rc = fwd
+                .iter()
+                .rev()
+                .map(|&c| if c < 4 { 3 - c } else { 4 })
+                .collect();
+            // The mate read is the reference on its own strand; seq[1] holds
+            // its reverse complement.
+            let mut seq = if rev != 0 { [rc, fwd] } else { [fwd, rc] };
+            let mut rescued = mb_hit_v::default();
+            let sc = mb_matesw_core(
+                (),
+                &opt,
+                &l2b,
+                &pes,
+                &anchor,
+                r0,
+                100,
+                &mut seq,
+                l2b_meth_t::L2B_METH_NONE,
+                &mut rescued,
+                0,
+                &mut ksw_extz_t::default(),
+            );
+            assert_eq!(rescued.a.len(), 1, "r0={r0} rev={rev}");
+            assert_eq!(
+                (rescued.a[0].ts, rescued.a[0].te),
+                (ms, me),
+                "r0={r0} rev={rev}"
+            );
+            assert_eq!(rescued.a[0].rev(), rev);
+            // Scored with the FF distribution, not -1 from a failed entry.
+            assert!(sc.unwrap() > 0.0, "r0={r0} rev={rev}");
+        }
+    }
+
+    #[test]
+    fn zero_insert_std_is_floored_instead_of_producing_nan() {
+        let mut opt = mb_opt_t::default();
+        crate::options::mb_opt_init(&mut opt);
+        let mut seg_off = Vec::new();
+        let mut seg_cnt = Vec::new();
+        let mut n_hit = Vec::new();
+        let mut hit = Vec::new();
+        for i in 0..24i64 {
+            seg_off.push((i * 2) as i32);
+            seg_cnt.push(2);
+            n_hit.extend([1, 1]);
+            hit.push(vec![unique_hit(0, 1000 + i * 10, 1050 + i * 10, 0, 1, 50)]);
+            hit.push(vec![unique_hit(0, 1200 + i * 10, 1250 + i * 10, 1, 2, 50)]);
+        }
+        let mut pes = [mb_pestat_t::default(); 4];
+        mb_pestat((), &opt, 24, &seg_off, &seg_cnt, &n_hit, &hit, &mut pes);
+        assert_eq!(pes[1].failed, 0);
+        assert_eq!((pes[1].avg, pes[1].std), (250.0, MIN_PE_STD));
+
+        // A zero std from the API (or `-I avg,0` upstream) must not give NaN.
+        pes[1].std = 0.0;
+        let s = mb_pair_score(&hit[0][0], &hit[1][0], &pes, 2);
+        assert!(s.is_finite() && s > 90.0, "score {s}");
+        pes[1].std = f64::NAN;
+        assert!(mb_pair_score(&hit[0][0], &hit[1][0], &pes, 2).is_finite());
     }
 
     #[test]

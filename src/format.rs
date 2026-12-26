@@ -518,46 +518,44 @@ pub fn mb_fmt_sam_with_rg(
     }
     kom_sprintf_lite(s, "\t%d", &[kom_sprintf_arg::d(flag)]);
 
+    // Positions are i64: upstream prints `int64_t` with `%d`, truncating POS,
+    // PNEXT, SA and XA on contigs longer than 2^31 bp (UPSTREAM_BUGS.md A10).
     let mut this_tid = -1i32;
-    let mut this_pos = -1i32;
+    let mut this_pos = -1i64;
     if let Some(r) = r {
         this_tid = r.tid as i32;
-        this_pos = r.ts as i32;
+        this_pos = r.ts;
         append_byte(s, b'\t');
         append_cstr_str(s, &l2b.ctg[r.tid as usize].name);
         append_byte(s, b'\t');
-        append_i32(s, r.ts as i32 + 1);
+        append_i64(s, r.ts + 1);
         append_byte(s, b'\t');
         append_i32(s, r.mapq);
         append_byte(s, b'\t');
         write_sam_cigar(s, flag, 0, t.l_seq as i32, r, opt.flag);
     } else if let Some(prev) = r_prev {
         this_tid = prev.tid as i32;
-        this_pos = prev.ts as i32;
+        this_pos = prev.ts;
         append_byte(s, b'\t');
         append_cstr_str(s, &l2b.ctg[this_tid as usize].name);
         append_byte(s, b'\t');
-        append_i32(s, this_pos + 1);
+        append_i64(s, this_pos + 1);
         append_bytes(s, b"\t0\t*");
     } else {
         kom_sprintf_lite(s, "\t*\t0\t0\t*", &[]);
     }
 
     if n_seg > 1 {
-        let mut tlen = 0i32;
+        let mut tlen = 0i64;
         if this_tid >= 0 {
             if let Some(next) = r_next {
                 if this_tid as i64 == next.tid {
                     if let Some(r) = r {
-                        let this_pos5 = if r.rev() != 0 {
-                            r.te as i32 - 1
-                        } else {
-                            this_pos
-                        };
+                        let this_pos5 = if r.rev() != 0 { r.te - 1 } else { this_pos };
                         let next_pos5 = if next.rev() != 0 {
-                            next.te as i32 - 1
+                            next.te - 1
                         } else {
-                            next.ts as i32
+                            next.ts
                         };
                         tlen = next_pos5 - this_pos5;
                     }
@@ -567,7 +565,8 @@ pub fn mb_fmt_sam_with_rg(
                     append_cstr_str(s, &l2b.ctg[next.tid as usize].name);
                     append_byte(s, b'\t');
                 }
-                kom_sprintf_lite(s, "%d\t", &[kom_sprintf_arg::d(next.ts as i32 + 1)]);
+                append_i64(s, next.ts + 1);
+                append_byte(s, b'\t');
             } else {
                 let primary = get_sam_pri(n_h, h).expect("mapped segment has a SAM primary");
                 append_byte(s, b'\t');
@@ -577,14 +576,14 @@ pub fn mb_fmt_sam_with_rg(
                     append_cstr_str(s, &l2b.ctg[primary.tid as usize].name);
                 }
                 append_byte(s, b'\t');
-                append_i32(s, primary.ts as i32 + 1);
+                append_i64(s, primary.ts + 1);
                 append_byte(s, b'\t');
             }
         } else if let Some(next) = r_next {
             append_byte(s, b'\t');
             append_cstr_str(s, &l2b.ctg[next.tid as usize].name);
             append_byte(s, b'\t');
-            append_i32(s, next.ts as i32 + 1);
+            append_i64(s, next.ts + 1);
             append_byte(s, b'\t');
         } else {
             kom_sprintf_lite(s, "\t*\t0\t", &[]);
@@ -594,7 +593,8 @@ pub fn mb_fmt_sam_with_rg(
         } else if tlen < 0 {
             tlen -= 1;
         }
-        kom_sprintf_lite(s, "%d\t", &[kom_sprintf_arg::d(tlen)]);
+        append_i64(s, tlen);
+        append_byte(s, b'\t');
     } else {
         kom_sprintf_lite(s, "\t*\t0\t0\t", &[]);
     }
@@ -632,6 +632,10 @@ pub fn mb_fmt_sam_with_rg(
                 kom_sprintf_lite(s, "*", &[]);
             }
         }
+    } else if t.l_seq == 0 {
+        // Upstream prints an empty SEQ (and QUAL, for FASTQ) for a zero-length
+        // read; SAM requires `*` for both (UPSTREAM_BUGS.md A9).
+        kom_sprintf_lite(s, "*\t*", &[]);
     } else {
         sam_write_sq(s, seq, t.l_seq as i32, 0, 0);
         kom_sprintf_lite(s, "\t", &[]);
@@ -701,7 +705,7 @@ pub fn mb_fmt_sam_with_rg(
                         };
                         append_cstr_str(s, &l2b.ctg[q.tid as usize].name);
                         append_byte(s, b',');
-                        append_i32(s, q.ts as i32 + 1);
+                        append_i64(s, q.ts + 1);
                         append_byte(s, b',');
                         append_byte(s, if q.rev() != 0 { b'-' } else { b'+' });
                         append_byte(s, b',');
@@ -760,7 +764,7 @@ pub fn mb_fmt_sam_with_rg(
                                 append_cstr_str(s, &l2b.ctg[q.tid as usize].name);
                                 append_byte(s, b',');
                                 append_byte(s, if q.rev() != 0 { b'-' } else { b'+' });
-                                append_i32(s, q.ts as i32 + 1);
+                                append_i64(s, q.ts + 1);
                                 append_byte(s, b',');
                                 write_sam_cigar(s, 0, 0, t.l_seq as i32, q, opt.flag);
                                 kom_sprintf_lite(
@@ -1446,5 +1450,82 @@ mod tests {
         assert!(!got.contains("\tAS:i:"));
         assert!(!got.contains("\tNM:i:"));
         assert!(!got.contains("\tMD:Z:"));
+    }
+
+    #[test]
+    fn sam_empty_read_prints_star_for_seq_and_qual() {
+        let l2b = l2b_t {
+            n_ctg: 1,
+            ctg: vec![l2b_ctg_t {
+                name: "chr1".to_string(),
+                len: 100,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for qual in [None, Some("".into())] {
+            let read = mb_bseq1_t {
+                l_seq: 0,
+                name: "e".into(),
+                seq: "".into(),
+                qual,
+                ..Default::default()
+            };
+            let mut out = kstring_t::default();
+            mb_fmt_sam(
+                (), &mut out, &l2b, &read, 1, &[0], &[mb_hit_buf_t::default()], 0,
+                &opt_with_flag(0), 0, 0,
+            );
+            let got = String::from_utf8_lossy(&out.s[..out.l]);
+            assert_eq!(got, "e\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\n");
+        }
+    }
+
+    #[test]
+    fn sam_positions_beyond_i32_are_not_truncated() {
+        const BIG: i64 = 3_000_000_000;
+        let l2b = l2b_t {
+            n_ctg: 1,
+            ctg: vec![l2b_ctg_t {
+                name: "big".to_string(),
+                len: BIG as u64 + 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let read = mb_bseq1_t {
+            l_seq: 4,
+            name: "q".into(),
+            seq: "ACGT".into(),
+            ..Default::default()
+        };
+        let mk = |ts: i64, rev: u8| {
+            let mut h = mb_hit_t {
+                tid: 0,
+                ts,
+                te: ts + 4,
+                qe: 4,
+                mlen: 4,
+                blen: 4,
+                mapq: 60,
+                p: Some(mb_extra_t::default().with_cigar(&[4 << 4 | MB_CIGAR_MATCH])),
+                ..Default::default()
+            };
+            h.set_rev(rev);
+            h.set_sam_pri(1);
+            h
+        };
+        let hits = [
+            mb_hit_buf_t::from_vec(vec![mk(BIG, 0)]),
+            mb_hit_buf_t::from_vec(vec![mk(BIG + 300, 1)]),
+        ];
+        let mut out = kstring_t::default();
+        mb_fmt_sam(
+            (), &mut out, &l2b, &read, 2, &[1, 1], &hits, 0, &opt_with_flag(0), 0, 4,
+        );
+        let line = String::from_utf8_lossy(&out.s[..out.l]).into_owned();
+        let fields = line.split('\t').collect::<Vec<_>>();
+        assert_eq!(&fields[2..4], &["big", "3000000001"]);
+        assert_eq!(&fields[6..9], &["=", "3000000301", "304"]);
     }
 }
