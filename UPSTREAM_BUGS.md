@@ -409,3 +409,74 @@ early when `n == 0` fixes it.
   bound is computed in `int` (`ez->max` is a `uint32_t max:31` bitfield, which
   promotes to `int`), so large scores or penalties can overflow signed
   arithmetic, which is undefined behaviour.
+
+---
+
+## D. Found in round 2 (all reproduced)
+
+### D1. Gap penalty below half the mismatch penalty aborts mapping (Reproduced)
+
+When `2*(q+e)` is smaller than the largest mismatch penalty, `ksw_extz2_sse`/`ksw_extd2_sse`
+return straight away (`-min_sc > 2*(q+e)`) with no CIGAR and `score = KSW_NEG_INF`. Gap filling
+then adds `-2^30` to `dp_score` (signed overflow after a few additions) and `mb_update_extra`
+asserts:
+```
+$MB map -O 4,24 -E 1,1 -B 11 $IDX test/chrM-read_1.fa.gz
+$MB map -x lr -O 2 -E 1 $IDX test/chrM-read_1.fa.gz
+  -> Assertion failed: (qoff == r->qe - r->qs && toff == r->te - r->ts), function mb_update_extra, file align.c, line 264.
+```
+**Fix:** reject such options (`max(b, b_ambi) > 2*min(q+e, q2+e2)`), or treat an early ksw return
+as a z-drop.
+
+### D2. Large gap penalties overflow the 8-bit kernels and give garbage alignments (Reproduced)
+
+`mb_opt_check` only requires `a + max(q+e, q2+e2) <= 127`. In practice extz2 breaks once
+`a + 2(q+e) >= 128`, and extd2 breaks once `(q+e)+(q2+e2)` is about 129 or more:
+```
+$MB map -O 12,112 -E 2,1 $IDX reads.fa  ->  19M1I84M2I34M4D9M   NM:i:11  AS:i:202 ms:i:210
+$MB map -O 12,120 -E 2,1 $IDX reads.fa  ->  20S20D56M1I1M2I2D1M1D1I2M...  NM:i:132 AS:i:298 ms:i:112
+```
+**Fix:** tighten the check to `a + 2*(q+e) <= 127` and `(q+e)+(q2+e2) <= 127`.
+
+### D3. Out-of-range thread, k-mer and fastmap options cause memory errors (Reproduced, ASan)
+
+```
+map -t 0           ->  heap-buffer-overflow map-main.c:41 in worker_for_se_batch
+map -t -1          ->  calloc-overflow map-main.c:132 in worker_pipeline
+map -k 0           ->  heap-buffer-overflow bwt.c:397 in mb_bwt_smem_batch
+fastmap -l 0       ->  heap-buffer-overflow bwt.c:257 in mb_bwt_back
+fastmap -w -1      ->  calloc-overflow fastmap.c:118 in main_fastmap
+fastmap <missing>  ->  fastmap.c:114: member access within null pointer of type 'mb_idx_t'
+index -u -1        ->  index.c:96: shift exponent -1 is negative   (B2 covers only -u >= 31)
+```
+**Fix:** validate these values.
+
+### D4. An empty reference builds an index that `map` then reads through a wild pointer (Reproduced, ASan)
+
+```
+printf '>e\n\n>f\n' > allempty.fa
+$ASAN index allempty.fa ae      # exit 0
+$ASAN map ae reads.fq           # AddressSanitizer in seek_block bwt.c:164
+                                #   <- mb_bwt_rank2a <- mb_bwt_extend <- mb_bwt_count_kmer <- mb_idx_load
+```
+With `seq_len == 0`, `mb_bwt_cache` calls rank with `k-1` wrapped around. `index -l` on an empty
+FASTA instead divides by zero (`bwtgen.c:371`). **Fix:** reject an empty reference in
+`main_index`.
+**Rust:** rejects it with an error.
+
+### D5. A final lone `\r`, or a `>` at EOF, is parsed differently depending on file size (Reproduced)
+
+`ks_getuntil2` sets `is_eof` only after a short read. When the input length is an exact multiple
+of the 16 KiB buffer, the last line is parsed differently from any other length:
+```
+# same layout: ">pad\n<seq>\n>last\n<222bp>\n\r"
+k16384.fa (16384 bytes): last record is 222 bp   (the \r is trimmed)
+k16383.fa (16383 bytes): last record is 223 bp   (the \r is kept as a base)
+```
+A `>` as the last byte likewise gives an extra empty record (reads) or a zero-length contig with
+an empty name (index) only at these sizes.
+**Rust:** gives the "not a multiple of 16 KiB" result whatever the size (DECISIONS D17).
+
+### D6. `bench -n 0` on a missing index exits 0 (Reproduced)
+
+This belongs with B3: the index load is unchecked.
