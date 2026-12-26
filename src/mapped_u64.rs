@@ -5,6 +5,54 @@ use std::path::Path;
 #[cfg(all(unix, not(target_arch = "wasm32"), target_endian = "little"))]
 use std::sync::Arc;
 
+/// Bytes requested per step when the input size is unknown.
+const UNSIZED_READ_CHUNK: usize = 1 << 24;
+
+/// Reads `n` values of `T` in their in-memory byte layout.
+///
+/// When `size_checked` is true the caller has checked `n` against the size of
+/// a regular file, so the buffer is allocated at once. Otherwise (a pipe or
+/// other stream) the buffer grows in bounded steps as data arrives, so a header
+/// that claims more data than the stream holds reaches end of input instead of
+/// a huge zero-filled allocation.
+///
+/// # Safety
+///
+/// `T` must be plain data with no padding that is valid for any bit pattern.
+pub(crate) unsafe fn read_pod_vec<T: Copy + Default, R: std::io::Read + ?Sized>(
+    reader: &mut R,
+    n: usize,
+    size_checked: bool,
+) -> Option<Vec<T>> {
+    let elem = std::mem::size_of::<T>().max(1);
+    n.checked_mul(elem)?;
+    let step = if size_checked {
+        n
+    } else {
+        (UNSIZED_READ_CHUNK / elem).max(1)
+    };
+    let mut v: Vec<T> = Vec::new();
+    if size_checked {
+        v.try_reserve_exact(n).ok()?;
+    }
+    while v.len() < n {
+        let start = v.len();
+        let end = start + step.min(n - start);
+        v.try_reserve(end - start).ok()?;
+        v.resize(end, T::default());
+        // SAFETY: the range lies in initialized elements of `v`, and the caller
+        // guarantees that any bytes form valid values of `T`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                v.as_mut_ptr().add(start).cast::<u8>(),
+                (end - start) * std::mem::size_of::<T>(),
+            )
+        };
+        reader.read_exact(bytes).ok()?;
+    }
+    Some(v)
+}
+
 #[derive(Clone, Debug)]
 pub enum U64Storage {
     Owned(Vec<u64>),

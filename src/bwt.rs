@@ -1075,6 +1075,18 @@ pub fn mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) {
     bwt.sa[0] = u64::MAX;
 }
 
+/// A valid BWT reaches a sampled row in at most `seq_len` inverse-Psi steps.
+/// A crafted index whose inverse-Psi permutation has a cycle without a sampled
+/// row would otherwise make the suffix-array lookup loop forever. There is no
+/// way to recover a position from such an index, so stop with a clear message.
+#[cold]
+#[inline(never)]
+fn inv_psi_cycle_without_sample(row: u64) -> ! {
+    panic!(
+        "corrupt BWT index: inverse-Psi walk from row {row} never reaches a sampled suffix-array row"
+    );
+}
+
 /// Original C global function `mb_bwt_sa` from `minibwa/bwt.c:490`.
 #[inline(always)]
 pub fn mb_bwt_sa(bwt: &mb_bwt_t, mut k: u64) -> u64 {
@@ -1082,6 +1094,9 @@ pub fn mb_bwt_sa(bwt: &mb_bwt_t, mut k: u64) -> u64 {
     let mask = (1u64 << bwt.sa_bit) - 1;
     while (k & mask) != 0 {
         sa += 1;
+        if sa > bwt.seq_len {
+            inv_psi_cycle_without_sample(k);
+        }
         k = bwt_invPsi(bwt, k);
     }
     sa.wrapping_add(bwt.sa[(k >> bwt.sa_bit) as usize])
@@ -1121,6 +1136,9 @@ pub fn mb_bwt_sa_batch_with_scratch(
     let mut step = 0u64;
     let mut r = z.len();
     while r > 0 {
+        if step > bwt.seq_len {
+            inv_psi_cycle_without_sample(z[0].0);
+        }
         let r0 = r;
         r = 0;
         for i in 0..r0 {
@@ -1256,32 +1274,33 @@ pub fn mb_bwt_cache(bwt: &mut mb_bwt_t, len: i32) {
     bwt.pre = pre;
 }
 
+/// Reads up to `size` bytes into `a` in 16 MiB requests and returns the number
+/// of bytes read. Reading stops at end of input, on an error other than
+/// `Interrupted`, or when `a` is full, so a `size` larger than `a` is not an
+/// error.
+///
 /// Original C static function `read_huge` from `minibwa/bwt.c:588`.
 pub fn read_huge<R: Read>(fp: &mut R, size: u64, a: &mut [u8]) -> u64 {
     let bufsize = 0x1000000usize;
+    let end = usize::try_from(size).map_or(a.len(), |size| size.min(a.len()));
     let mut offset = 0usize;
-    let mut remaining = size as usize;
-    while remaining > 0 {
-        let x = bufsize.min(remaining);
+    while offset < end {
+        let x = bufsize.min(end - offset);
         match fp.read(&mut a[offset..offset + x]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                remaining -= n;
-                offset += n;
-            }
+            Ok(0) => break,
+            Ok(n) => offset += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
         }
     }
     offset as u64
 }
 
-fn read_huge_u64_vec<R: Read>(fp: &mut R, n: u64) -> Option<Vec<u64>> {
+fn read_huge_u64_vec<R: Read>(fp: &mut R, n: u64, size_checked: bool) -> Option<Vec<u64>> {
     let n = usize::try_from(n).ok()?;
-    let byte_len = n.checked_mul(8)?;
-    let mut words = Vec::new();
-    words.try_reserve_exact(n).ok()?;
-    words.resize(n, 0u64);
-    let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), byte_len) };
-    fp.read_exact(bytes).ok()?;
+    // SAFETY: u64 has no padding and every bit pattern is valid.
+    #[allow(unused_mut)]
+    let mut words: Vec<u64> = unsafe { crate::mapped_u64::read_pod_vec(fp, n, size_checked) }?;
     #[cfg(target_endian = "big")]
     for x in &mut words {
         *x = u64::from_le(*x);
@@ -1451,10 +1470,11 @@ pub fn mb_bwt_load<P: AsRef<Path>>(fn_: P) -> Option<mb_bwt_t> {
     let expected_n_sa = expected_sa_count(&bwt)?;
     let expected_bytes = 56 + 8 * (bwt.data_len + expected_n_sa);
     let metadata = fp.metadata().ok()?;
-    if metadata.is_file() && metadata.len() < expected_bytes {
+    let size_checked = metadata.is_file();
+    if size_checked && metadata.len() < expected_bytes {
         return None;
     }
-    bwt.data = read_huge_u64_vec(&mut fp, bwt.data_len)?.into();
+    bwt.data = read_huge_u64_vec(&mut fp, bwt.data_len, size_checked)?.into();
     let mut n_sa = [0u8; 8];
     fp.read_exact(&mut n_sa).ok()?;
     bwt.n_sa = u64::from_le_bytes(n_sa);
@@ -1462,7 +1482,7 @@ pub fn mb_bwt_load<P: AsRef<Path>>(fn_: P) -> Option<mb_bwt_t> {
         return None;
     }
     if bwt.n_sa > 0 {
-        bwt.sa = read_huge_u64_vec(&mut fp, bwt.n_sa)?.into();
+        bwt.sa = read_huge_u64_vec(&mut fp, bwt.n_sa, size_checked)?.into();
     }
     #[cfg(feature = "validateinput")]
     validate_bwt(&bwt)?;
@@ -1887,6 +1907,90 @@ mod tests {
         let expected: Vec<u64> = xs.iter().map(|&x| mb_bwt_sa(&bwt, x)).collect();
         mb_bwt_sa_batch((), &bwt, xs.len() as i64, &mut xs);
         assert_eq!(xs, expected);
+    }
+
+    /// Finds a raw BWT whose inverse-Psi permutation has a cycle that avoids
+    /// row 0, the only sampled row when `sa_bit` exceeds the length.
+    fn bwt_with_unsampled_inv_psi_cycle() -> (mb_bwt_t, u64) {
+        for code in 0u32..(1 << 12) {
+            let raw: Vec<u8> = (0..6).map(|i| ((code >> (2 * i)) & 3) as u8).collect();
+            for primary in 1..=raw.len() as u64 {
+                let mut bwt = mb_bwt_init_from_raw(1, &raw, raw.len() as u64, primary);
+                bwt.sa_bit = 4;
+                bwt.n_sa = (bwt.seq_len + (1u64 << bwt.sa_bit)) >> bwt.sa_bit;
+                bwt.sa = vec![u64::MAX; bwt.n_sa as usize].into();
+                for start in 1..=bwt.seq_len {
+                    let mut k = start;
+                    let mut reached = false;
+                    for _ in 0..=bwt.seq_len + 1 {
+                        if k == 0 {
+                            reached = true;
+                            break;
+                        }
+                        k = bwt_invPsi(&bwt, k);
+                    }
+                    if !reached {
+                        return (bwt, start);
+                    }
+                }
+            }
+        }
+        panic!("no BWT with an unsampled inverse-Psi cycle found");
+    }
+
+    #[test]
+    fn sa_lookup_stops_on_inv_psi_cycle_without_sample() {
+        let (bwt, row) = bwt_with_unsampled_inv_psi_cycle();
+        let single = std::panic::catch_unwind(|| mb_bwt_sa(&bwt, row));
+        let message = single.expect_err("cycle must not return a position");
+        let message = message.downcast_ref::<String>().expect("panic message");
+        assert!(message.contains("corrupt BWT index"), "{message}");
+
+        let batch = std::panic::catch_unwind(|| {
+            let mut xs = vec![0, row];
+            mb_bwt_sa_batch((), &bwt, 2, &mut xs);
+        });
+        assert!(batch.is_err());
+    }
+
+    #[test]
+    fn unsized_input_with_lying_length_stops_at_end_of_input() {
+        // 64 GiB claimed, 24 bytes present: chunks grow only as data arrives.
+        let data: Vec<u8> = (0..24).collect();
+        let mut short = std::io::Cursor::new(data.clone());
+        assert_eq!(read_huge_u64_vec(&mut short, 1 << 33, false), None);
+
+        let expected: Vec<u64> = (0..3)
+            .map(|i| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap()))
+            .collect();
+        for size_checked in [false, true] {
+            let mut exact = std::io::Cursor::new(data.clone());
+            assert_eq!(read_huge_u64_vec(&mut exact, 3, size_checked), Some(expected.clone()));
+        }
+    }
+
+    #[test]
+    fn read_huge_tolerates_short_buffers_and_interrupts() {
+        struct Interrupting<'a>(&'a [u8], bool);
+        impl Read for Interrupting<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(self.0.len()).min(3);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let src: Vec<u8> = (0..10).collect();
+        let mut a = [0u8; 8];
+        assert_eq!(read_huge(&mut Interrupting(&src, false), 100, &mut a), 8);
+        assert_eq!(a[..], src[..8]);
+        let mut b = [0u8; 16];
+        assert_eq!(read_huge(&mut Interrupting(&src, false), 100, &mut b), 10);
+        assert_eq!(read_huge(&mut Interrupting(&src, false), 4, &mut b), 4);
     }
 
     #[test]

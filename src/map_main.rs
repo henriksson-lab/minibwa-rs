@@ -10,7 +10,7 @@ use crate::format::{mb_escape, mb_fmt_sam_hdr_with_rg, mb_format_with_rg};
 use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
 use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
 use crate::kommon::{
-    kom_atof, kom_atoi, kom_parse_num, kom_percent_cpu, kom_realtime, kom_strtol, kstring_t,
+    kom_atof, kom_atoi, kom_parse_num, kom_strtod, kom_percent_cpu, kom_realtime, kom_strtol, kstring_t,
     KOM_NT4_TABLE,
 };
 use crate::kthread::kt_for_rayon;
@@ -1444,25 +1444,52 @@ fn c_atof_f32(s: &str) -> f32 {
     kom_atof(s) as f32
 }
 
-fn set_ins_size(opt: &mut mb_opt_t, arg: &str) {
-    let fields = c_str(arg).split(',').collect::<Vec<_>>();
-    opt.pe_avg = fields.first().map_or(0, |x| (kom_atof(x) + 0.499) as i32);
-    let std = fields
-        .get(1)
-        .map_or_else(|| opt.pe_avg as f64 * 0.1, |x| kom_atof(x));
+/// Parses `-I avg[,std[,max[,min]]]` like C: a field is read only when the
+/// character right after the previous number is a comma, so trailing text
+/// after a number makes the remaining fields take their defaults. With the
+/// `validateinput` feature, a value that C would only partly read is an error.
+fn set_ins_size(opt: &mut mb_opt_t, arg: &str) -> Result<(), String> {
+    let s = c_str(arg);
+    let bytes = s.as_bytes();
+    let (avg, mut q) = kom_strtod(s);
+    let mut malformed = q == 0;
+    opt.pe_avg = (avg + 0.499) as i32;
+    let std = if bytes.get(q) == Some(&b',') {
+        let (x, used) = kom_strtod(&s[q + 1..]);
+        malformed |= used == 0;
+        q += 1 + used;
+        x
+    } else {
+        opt.pe_avg as f64 * 0.1
+    };
     opt.pe_std = (std + 0.499) as i32;
-    opt.pe_hi = fields.get(2).map_or_else(
-        || opt.pe_avg.saturating_add(opt.pe_std.saturating_mul(4)),
-        |x| c_atoi_i32(x),
-    );
-    opt.pe_lo = fields.get(3).map_or_else(
-        || opt.pe_avg.saturating_sub(opt.pe_std.saturating_mul(4)),
-        |x| c_atoi_i32(x),
-    );
+    opt.pe_hi = if bytes.get(q) == Some(&b',') {
+        let (x, used) = c_strtol_i32(&s[q + 1..]);
+        malformed |= used == 0;
+        q += 1 + used;
+        x
+    } else {
+        opt.pe_avg.saturating_add(opt.pe_std.saturating_mul(4))
+    };
+    opt.pe_lo = if bytes.get(q) == Some(&b',') {
+        let (x, used) = c_strtol_i32(&s[q + 1..]);
+        malformed |= used == 0;
+        q += 1 + used;
+        x
+    } else {
+        opt.pe_avg.saturating_sub(opt.pe_std.saturating_mul(4))
+    };
+    malformed |= q != bytes.len();
+    if cfg!(feature = "validateinput") && malformed {
+        return Err(format!(
+            "invalid -I value '{s}': expected avg[,std[,max[,min]]] numbers"
+        ));
+    }
     if opt.pe_lo < 1 {
         opt.pe_lo = 1;
     }
     opt.flag |= MB_F_PE_PREDEF;
+    Ok(())
 }
 
 /// Original C global function `main_map` from `minibwa/map-main.c:351`.
@@ -1682,7 +1709,9 @@ fn main_map_impl(
         } else if c == 'H' as i32 {
             hdr_ins = mb_insert_hdr(arg);
         } else if c == 'I' as i32 {
-            set_ins_size(&mut mo, arg);
+            if let Err(error) = set_ins_size(&mut mo, arg) {
+                return (1, format!("ERROR: {error}\n"));
+            }
         } else if c == 'K' as i32 {
             let (x, used) = kom_parse_num(arg);
             mo.mb_size = x;
@@ -2028,10 +2057,30 @@ fn main_mem_impl(
         } else if c == 'Y' as i32 {
             mo.flag |= MB_F_SUPP_SOFT;
         } else if c == 'I' as i32 {
-            set_ins_size(&mut mo, arg);
+            if let Err(error) = set_ins_size(&mut mo, arg) {
+                return (1, format!("ERROR: {error}\n"));
+            }
         } else if c == ':' as i32 || c == '?' as i32 {
-            let (ret, text) = usage_mem(false, &mo);
-            return (ret, text);
+            // C ignores these and continues; say so instead of staying silent.
+            let opt_name = if o.opt == 0 {
+                // A long option: report the argument as given.
+                args.get(o.erri as usize).map_or_else(String::new, |arg| c_str(arg).to_string())
+            } else {
+                format!("-{}", char::from(o.opt as u8))
+            };
+            if c == ':' as i32 {
+                diagln!(
+                    diag,
+                    LEVEL_WARNING,
+                    "[W::main_mem] option '{opt_name}' requires an argument; ignored"
+                );
+            } else {
+                diagln!(
+                    diag,
+                    LEVEL_WARNING,
+                    "[W::main_mem] unknown option '{opt_name}' ignored"
+                );
+            }
         }
     }
     if argc - o.ind < 2 {
@@ -2415,13 +2464,35 @@ mod tests {
     #[test]
     fn insert_size_uses_upstream_rounding() {
         let mut opt = mb_opt_t::default();
-        set_ins_size(&mut opt, "400.5,35.5");
+        set_ins_size(&mut opt, "400.5,35.5").unwrap();
         assert_eq!(
             (opt.pe_avg, opt.pe_std, opt.pe_lo, opt.pe_hi),
             (400, 35, 260, 540)
         );
-        set_ins_size(&mut opt, "405");
+        set_ins_size(&mut opt, "405").unwrap();
         assert_eq!((opt.pe_avg, opt.pe_std), (405, 40));
+    }
+
+    #[test]
+    fn insert_size_reads_a_field_only_after_a_comma() {
+        let parse = |arg: &str| {
+            let mut opt = mb_opt_t::default();
+            set_ins_size(&mut opt, arg).map(|()| (opt.pe_avg, opt.pe_std, opt.pe_hi, opt.pe_lo))
+        };
+        assert_eq!(parse("300,30,600,100"), Ok((300, 30, 600, 100)));
+        assert_eq!(parse("300,30"), Ok((300, 30, 420, 180)));
+        if cfg!(feature = "validateinput") {
+            for bad in ["300,30,600.5,100", "300x,50", "", "300,", "300,30,600,100,5", "a"] {
+                assert!(parse(bad).is_err(), "{bad}");
+            }
+        } else {
+            // "600.5": strtol stops at '.', so min keeps its default like C.
+            assert_eq!(parse("300,30,600.5,100"), Ok((300, 30, 600, 180)));
+            // "300x": std is not read and defaults to 10% of the average.
+            assert_eq!(parse("300x,50"), Ok((300, 30, 420, 180)));
+            assert_eq!(parse("300,"), Ok((300, 0, 300, 300)));
+            assert_eq!(parse("300,30,600,100,5"), Ok((300, 30, 600, 100)));
+        }
     }
 
     #[test]
@@ -2684,6 +2755,29 @@ mod tests {
         assert!(out.starts_with("@HD\tVN:1.6\tSO:unsorted\tGO:query\n"));
         assert!(out.contains("@CO\tmem-mode\n"));
         assert!(out.contains("\tMD:Z:"));
+    }
+
+    #[test]
+    fn mem_ignores_unknown_and_argument_missing_options_like_c() {
+        let args = |extra: &[&str]| {
+            let mut v = vec!["mem".to_string(), "-Z".to_string()];
+            v.push("minibwa/chrM-human".to_string());
+            v.push("minibwa/test/chrM-read_1.fa.gz".to_string());
+            v.extend(extra.iter().map(|x| x.to_string()));
+            v
+        };
+        let (ret, out) = main_mem(&args(&[]));
+        assert_eq!(ret, 0);
+        assert!(out.starts_with("@HD\t"));
+        let (ret_missing, out_missing) = main_mem(&args(&["-k"]));
+        assert_eq!(ret_missing, 0);
+        let body = |sam: &str| {
+            sam.lines()
+                .filter(|line| !line.starts_with("@PG"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(body(&out_missing), body(&out));
     }
 
     #[test]

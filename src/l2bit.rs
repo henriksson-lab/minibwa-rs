@@ -806,13 +806,15 @@ fn write_u64_slice_le<W: Write + ?Sized>(writer: &mut W, words: &[u64]) -> std::
     }
 }
 
-fn read_intv_vec_le<R: Read + ?Sized>(reader: &mut R, n: usize) -> Option<Vec<l2b_intv_t>> {
-    let byte_len = n.checked_mul(std::mem::size_of::<l2b_intv_t>())?;
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).ok()?;
-    v.resize(n, l2b_intv_t::default());
-    let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), byte_len) };
-    reader.read_exact(bytes).ok()?;
+fn read_intv_vec_le<R: Read + ?Sized>(
+    reader: &mut R,
+    n: usize,
+    size_checked: bool,
+) -> Option<Vec<l2b_intv_t>> {
+    // SAFETY: l2b_intv_t is repr(C) with two u64 fields and no padding.
+    #[allow(unused_mut)]
+    let mut v: Vec<l2b_intv_t> =
+        unsafe { crate::mapped_u64::read_pod_vec(reader, n, size_checked) }?;
     #[cfg(target_endian = "big")]
     for x in &mut v {
         x.st = u64::from_le(x.st);
@@ -899,7 +901,15 @@ fn read_l2b<R: Read>(mut fp: R, file_size: Option<u64>) -> Option<l2b_t> {
     if file_size.is_some_and(|size| size < expected_size as u64) {
         return None;
     }
-    l2b.ctg.try_reserve_exact(l2b.n_ctg as usize).ok()?;
+    // Sizes from the header were checked against a regular file. For other
+    // input, buffers grow only as data arrives.
+    let size_checked = file_size.is_some();
+    let ctg_reserve = if size_checked {
+        l2b.n_ctg as usize
+    } else {
+        (l2b.n_ctg as usize).min(1 << 16)
+    };
+    l2b.ctg.try_reserve_exact(ctg_reserve).ok()?;
     let mut off = 0u64;
     for _ in 0..l2b.n_ctg {
         let mut len_buf = [0u8; 8];
@@ -915,25 +925,19 @@ fn read_l2b<R: Read>(mut fp: R, file_size: Option<u64>) -> Option<l2b_t> {
     if off != l2b.tot_len {
         return None;
     }
-    l2b.ambi = read_intv_vec_le(&mut fp, l2b.n_ambi as usize)?;
-    l2b.mask = read_intv_vec_le(&mut fp, l2b.n_mask as usize)?;
-    let mut pac = Vec::new();
-    pac.try_reserve_exact(l2b.n_pac as usize).ok()?;
-    pac.resize(l2b.n_pac as usize, 0u64);
-    let pac_bytes =
-        unsafe { std::slice::from_raw_parts_mut(pac.as_mut_ptr().cast(), l2b.n_pac as usize * 8) };
-    fp.read_exact(pac_bytes).ok()?;
+    l2b.ambi = read_intv_vec_le(&mut fp, l2b.n_ambi as usize, size_checked)?;
+    l2b.mask = read_intv_vec_le(&mut fp, l2b.n_mask as usize, size_checked)?;
+    // SAFETY: u64 and u8 have no padding and every bit pattern is valid.
+    #[allow(unused_mut)]
+    let mut pac: Vec<u64> =
+        unsafe { crate::mapped_u64::read_pod_vec(&mut fp, l2b.n_pac as usize, size_checked) }?;
     #[cfg(target_endian = "big")]
     for x in &mut pac {
         *x = u64::from_le(*x);
     }
     l2b.pac = pac.into();
-    l2b.cat_name.try_reserve_exact(len_name).ok()?;
-    l2b.cat_comm.try_reserve_exact(len_comm).ok()?;
-    l2b.cat_name.resize(len_name, 0);
-    l2b.cat_comm.resize(len_comm, 0);
-    fp.read_exact(&mut l2b.cat_name).ok()?;
-    fp.read_exact(&mut l2b.cat_comm).ok()?;
+    l2b.cat_name = unsafe { crate::mapped_u64::read_pod_vec(&mut fp, len_name, size_checked) }?;
+    l2b.cat_comm = unsafe { crate::mapped_u64::read_pod_vec(&mut fp, len_comm, size_checked) }?;
     read_l2b_names(&mut l2b)?;
     #[cfg(feature = "validateinput")]
     validate_l2b(&l2b)?;
@@ -1157,6 +1161,24 @@ pub fn l2b_save_pac_meth<P: AsRef<Path>>(fn_: P, l2b: &l2b_t, both_strand: i32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsized_l2b_with_lying_sizes_stops_at_end_of_input() {
+        // The header claims 64 GiB of packed sequence but the stream ends
+        // after the contig lengths. Reading must fail without allocating it.
+        let tot_len = 1u64 << 38;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(L2B_MAGIC);
+        bytes.extend_from_slice(&[0; 4]);
+        for field in [1, tot_len, 0, 0, 1, 1, tot_len.div_ceil(32)] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&tot_len.to_le_bytes());
+        assert!(read_l2b(std::io::Cursor::new(&bytes), None).is_none());
+        let n_ambi_bytes = &mut bytes[24..32];
+        n_ambi_bytes.copy_from_slice(&(1u64 << 32).to_le_bytes());
+        assert!(read_l2b(std::io::Cursor::new(&bytes), None).is_none());
+    }
 
     #[cfg(feature = "validateinput")]
     #[test]
