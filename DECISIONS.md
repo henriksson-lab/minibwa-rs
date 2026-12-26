@@ -169,8 +169,10 @@ Round 3:
 - **D37**: `mb_sai_v_push_reserved` and `ksw_extd2_sse` are hardened against
   public-API inputs the CLI never produces: `mb_sai_v.n > a.len()` (heap
   overflow before) and `16*ceil(tlen/16) + qlen > i32::MAX` (i32 wrap gave an
-  out-of-bounds SIMD load; C uses pointer arithmetic). Both checks are cheap and
-  unconditional.
+  out-of-bounds SIMD load; C uses pointer arithmetic). Round 4 added
+  `mb_bwt_t::pre_len > i32::MAX` with a non-empty `pre` (wrapped negative and
+  read below the query buffer through `fastmap::batch_smem`), which now panics
+  once per batch. All checks are cheap and unconditional.
 - **Known caveat (same as C)**: with `--mmap`, the index file is mapped
   `MAP_SHARED`; if another process truncates or rewrites it while mapped, the
   process can crash with SIGBUS. Not fixable without copying the index.

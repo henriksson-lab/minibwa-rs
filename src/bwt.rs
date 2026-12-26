@@ -911,6 +911,8 @@ pub unsafe fn mb_bwt_smem_batch_ref(km: (), bwt: &mb_bwt_t, n: i32, a: &mut [mb_
 /// least `en` initialized query bytes, and each `v` must point to a live
 /// `mb_sai_v` available for exclusive access through that pointer. The query
 /// and output storage must remain valid throughout the call.
+/// (`bwt.pre_len` is checked here: a value above `i32::MAX` with a non-empty
+/// `bwt.pre` panics.)
 pub unsafe fn mb_bwt_smem_batch_ref_with_queue(
     km: (),
     bwt: &mb_bwt_t,
@@ -918,6 +920,14 @@ pub unsafe fn mb_bwt_smem_batch_ref_with_queue(
     a: &mut [mb_smem_entry_ref],
     tq: &mut tiny_queue_t,
 ) {
+    // `pre_len` is a public field: a value above i32::MAX would wrap negative
+    // and send the unchecked query reads below the buffer (UB). An empty `pre`
+    // never uses it.
+    let pre_len: i32 = if bwt.pre.is_empty() {
+        0
+    } else {
+        i32::try_from(bwt.pre_len).expect("mb_bwt_t::pre_len exceeds i32::MAX")
+    };
     tq_reset(km, tq, n);
     for i in 0..n {
         let s = unsafe { a.get_unchecked_mut(i as usize) };
@@ -951,10 +961,10 @@ pub unsafe fn mb_bwt_smem_batch_ref_with_queue(
                 s.x = xn + 1;
             } else {
                 s.i = s.x + s.min_len - 1;
-                if !bwt.pre.is_empty() && s.min_len >= bwt.pre_len as i32 {
+                if !bwt.pre.is_empty() && s.min_len >= pre_len {
                     s.kmer = 0;
                     let mut i = 0;
-                    while i < bwt.pre_len as i32 {
+                    while i < pre_len {
                         s.kmer = s.kmer << 2 | unsafe { smem_q_ref(s, s.i) } as u32;
                         s.i -= 1;
                         i += 1;
@@ -970,7 +980,7 @@ pub unsafe fn mb_bwt_smem_batch_ref_with_queue(
         } else if s.stage == 2 || s.stage == 5 {
             s.p = bwt.pre[s.kmer as usize];
             if s.p.size < s.min_occ as u64 {
-                s.i += bwt.pre_len as i32;
+                s.i += pre_len;
                 mb_bwt_set_intv(bwt, unsafe { smem_q_ref(s, s.i) } as i32, &mut s.p);
                 s.i -= 1;
             }
@@ -1013,10 +1023,10 @@ pub unsafe fn mb_bwt_smem_batch_ref_with_queue(
                     if c < 0 {
                         s.x = s.i + 1;
                         s.stage = 1;
-                    } else if !bwt.pre.is_empty() && s.i - s.x - 1 >= bwt.pre_len as i32 {
+                    } else if !bwt.pre.is_empty() && s.i - s.x - 1 >= pre_len {
                         s.kmer = 0;
                         let mut i = 0;
-                        while i < bwt.pre_len as i32 {
+                        while i < pre_len {
                             s.kmer = s.kmer << 2 | unsafe { smem_q_ref(s, s.i) } as u32;
                             s.i -= 1;
                             i += 1;
@@ -1607,6 +1617,32 @@ pub fn mb_bwt_load_mmap<P: AsRef<Path>>(fn_: P, preload: i32) -> Option<mb_bwt_t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[test]
+    #[should_panic(expected = "pre_len exceeds i32::MAX")]
+    fn smem_batch_ref_rejects_wrapping_pre_len() {
+        let raw: Vec<u8> = (0..257).map(|i| ((i * 7 + i / 3) & 3) as u8).collect();
+        let mut bwt = mb_bwt_init_from_raw(1, &raw, raw.len() as u64, 73);
+        mb_bwt_cache(&mut bwt, 2);
+        bwt.pre_len = u32::MAX;
+        let q = [0u8, 1, 2, 3];
+        let mut v = mb_sai_v::default();
+        let mut e = mb_smem_entry_ref {
+            q: q.as_ptr(),
+            v: &mut v,
+            st: 0,
+            en: 4,
+            min_len: 1,
+            min_occ: 1,
+            stage: 0,
+            x: 0,
+            i: 0,
+            kmer: 0,
+            p: mb_sai_t::default(),
+        };
+        unsafe { mb_bwt_smem_batch_ref((), &bwt, 1, std::slice::from_mut(&mut e)) };
+    }
 
     #[test]
     fn sai_v_push_handles_inconsistent_public_fields() {
