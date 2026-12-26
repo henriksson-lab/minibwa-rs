@@ -103,9 +103,17 @@ impl RawKseqReader {
                 break;
             }
             if line.first() == Some(&b'+') {
+                // A truncated or wrong-length quality is an error (DECISIONS D1),
+                // not a silent end of input.
                 if !line.ends_with(b"\n") {
                     self.eof = true;
-                    return Ok(None);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "FASTQ record '{}' is missing the quality line",
+                            String::from_utf8_lossy(&name)
+                        ),
+                    ));
                 }
                 let mut qual_len = 0usize;
                 let mut trailing_cr = 0usize;
@@ -138,7 +146,15 @@ impl RawKseqReader {
                 }
                 if qual_len != seq.len() {
                     self.eof = true;
-                    return Ok(None);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "FASTQ record '{}' has {} bases and {} quality bytes",
+                            String::from_utf8_lossy(&name),
+                            seq.len(),
+                            qual_len
+                        ),
+                    ));
                 }
                 break;
             }
@@ -635,7 +651,8 @@ mod tests {
             pending_header: None,
             eof: false,
         };
-        assert!(reader.try_read().unwrap().is_none());
+        let error = reader.try_read().unwrap_err();
+        assert!(error.to_string().contains("0 bases and 5 quality bytes"), "{error}");
     }
 
     #[test]
