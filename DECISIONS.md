@@ -99,8 +99,12 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
   length) instead of dropped. Junction reads then map with soft clips plus a
   supplementary record (UPSTREAM_BUGS D9).
   *Alternative:* re-seed (more BWT work per read; it doesn't help unique
-  junctions). *Why:* reads that don't cross a boundary are untouched. On a
-  199-contig test reference every read that differed from upstream crossed a cut.
+  junctions). *Why:* only reads whose seeds have an occurrence across a
+  boundary change. On a 199-contig test reference every read that differed from
+  upstream crossed a cut. A read lying inside one contig can still change when
+  its SMEM also occurs across a junction elsewhere (repeats at contig ends): the
+  extra occurrence is now kept, e.g. md:i:300 in upstream becomes md:i:150, which
+  is what upstream itself reports when the two halves aren't adjacent (round 3).
   Also: public `seed::process_batch` gained a `min_len` parameter.
 - **D23**: Scoring options are rejected when `max(b, b_ts, b_ambi) >
   2*min(q+e, q2+e2)` (the kernels refuse to align and upstream aborts), when
@@ -124,8 +128,9 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
   kernel is used with that pair (UPSTREAM_BUGS D7). Output differs from upstream
   only for such settings, e.g. `-O 12,23 -E 1,2`, `-O 3,9 -E 1,2`.
   *Alternative:* reject them like minimap2 does.
-- **D28**: `index`/`genbwt -t <= 0` is an error ("thread count must be
-  positive", matching `map`), and larger values are capped at the available
+- **D28 (revised in round 3)**: `index`/`genbwt -t 0` uses the available
+  parallelism (libsais/OpenMP treat 0 as "default"); `-t < 0` is an error
+  ("thread count must be positive"); larger values are capped at the available
   parallelism. Output doesn't depend on the thread count.
 - **D29**: A malformed reference FASTQ record (quality length ≠ sequence length,
   or a `+` line without a newline at EOF) is a hard error in `index`, whatever
@@ -141,6 +146,34 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
   pass its permuted argv back explicitly.
 - **D32**: `api_test_ex_batch::process_batch` returns bytes; `process_batch_bytes`
   is kept as an alias.
+
+Round 3:
+
+- **D33**: The `map`/`mem` worker pool is capped at the available parallelism
+  (`-t 5000` used to start 5000 threads: 145 s CPU for 2 reads). Batching still
+  uses the requested `-t`, so output is identical for every `-t`. `-t <= 0` stays
+  an error (D30).
+- **D34**: A pure I/D gap between adjacent anchors (D25) merges with a
+  preceding op of the same type and still pays its own gap-open. This is the
+  same as upstream when two kernel windows end and start with the same op, so
+  it's left as is. The pure gap also skips the z-drop test (upstream asserts
+  there, so there's no output to match). *Alternative:* charge only the extension
+  when merging, and z-drop when the gap cost exceeds `zdrop`.
+- **D35**: A valid gzip stream followed by trailing bytes that start with a
+  gzip magic is an error (exit 1, "incomplete deflate stream"), consistent with
+  B4/D1. zlib/C prints all records and exits 0. Records of the batch being read
+  when the error hits aren't printed. *Alternative:* ignore trailing garbage like
+  zlib's gzread does, or flush parsed records before failing.
+- **D36**: `fastmap -b N` grows its batch as records arrive (`-b 100000000`
+  took 9 GB in Rust, 43 MB in C; now 38 MB). Output is unchanged.
+- **D37**: `mb_sai_v_push_reserved` and `ksw_extd2_sse` are hardened against
+  public-API inputs the CLI never produces: `mb_sai_v.n > a.len()` (heap
+  overflow before) and `16*ceil(tlen/16) + qlen > i32::MAX` (i32 wrap gave an
+  out-of-bounds SIMD load; C uses pointer arithmetic). Both checks are cheap and
+  unconditional.
+- **Known caveat (same as C)**: with `--mmap`, the index file is mapped
+  `MAP_SHARED`; if another process truncates or rewrites it while mapped, the
+  process can crash with SIGBUS. Not fixable without copying the index.
 
 Not verified in round 1: big-endian and 32-bit x86 (type-checked only),
 creating non-UTF-8 file names (macOS refuses them), and release-build

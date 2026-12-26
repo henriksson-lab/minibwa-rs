@@ -314,12 +314,14 @@ AddressSanitizer: SEGV on unknown address 0x000000000000 ... map-main.c in yes_o
 ```
 **Rust:** fixed (prints an error).
 
-### B7. `bench -b msa -v <negative>`: VLA stack overflow (Reproduced, ASan)
+### B7. `bench -b msa -v <negative or large>`: VLA stack overflow (Reproduced, ASan)
 
 `main.c` declares `uint64_t sa[intv]` on the stack with an unchecked `-v`:
 ```
 main.c:190: runtime error ... ; AddressSanitizer: stack-overflow main.c:69 in main
 ```
+A large positive value crashes too (found in round 3):
+`bench -b msa -v 100000000 -n 2 -p ref.mbw` → segfault (exit 139), 800 MB VLA.
 **Rust:** fixed (rejects the value, uses the heap).
 
 ### B8. Three reads with the same name abort the whole run (Reproduced)
