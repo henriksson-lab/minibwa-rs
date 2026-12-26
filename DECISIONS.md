@@ -31,11 +31,11 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
   or masked bases (trailing `N`, lowercase, or a final lone `\r`), because Rust
   records the trailing run (UPSTREAM_BUGS A2). `.mbw` stays byte-identical.
   *Alternative:* copy upstream, which turns those bases into random bases.
-- **D5**: The insert-size standard deviation has a floor of 1, applied in
+- **D5** *(revised in round 2, see D20)*: The insert-size standard deviation has a floor of 1, applied in
   `pestat`, after `-I` parsing (once the window `[lo,hi]` is computed, so the
   window still matches C), and in pair scoring. *Alternative:* treat
   `dist == avg` as `ns = 0`, or reject `-I avg,0`.
-- **D6**: NM counts a substitution as a mismatch when it scores below a match
+- **D6** *(revised in round 2, see D21)*: NM counts a substitution as a mismatch when it scores below a match
   (it used to be when it scored below 0). This changes NM only with `-B 0` or
   unusual matrices. Methylation conversions that score as matches still don't
   count. *Alternative:* compare bases directly.
@@ -60,6 +60,25 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
   round 1.)
 - **D15**: Three reads with the same name exit 1 with an error, where upstream
   aborts on an assert. We don't fall back to single-end mapping.
+
+## Round 2 (2026-12-26)
+
+- **D16**: A corrupt `.mbw` whose header totals don't match its count blocks is
+  rejected cleanly at load (a constant-cost check). Corruption inside the BWT
+  body is only caught by the full `validate_bwt` scan, which stays behind
+  `validateinput`. Without it, such a file can still panic during load (never
+  UB). *Alternative:* always run the full scan (slows every index load) or use
+  checked arithmetic in the rank hot path. *Why:* cost; the user asked for costly
+  validation to sit behind the feature.
+- **D17**: For a final lone `\r` or a `>` at EOF, we always take upstream's
+  behaviour for inputs whose length is not a multiple of 16 KiB (the `\r` is a
+  base; a trailing `>` starts no record). Upstream's result depends on the file
+  length (UPSTREAM_BUGS D5). *Alternative:* trim the `\r` always, or model the
+  buffer boundary exactly.
+- **D18**: A reference with no bases is rejected by `index` with an error.
+  Upstream writes an index that crashes `map` (UPSTREAM_BUGS D4).
+- **D19**: `bench -b 2a` checksums differ from upstream, because Rust's `rank2a`
+  swaps `k > l` within a block where upstream returns garbage.
 
 Not verified in round 1: big-endian and 32-bit x86 (type-checked only),
 creating non-UTF-8 file names (macOS refuses them), and release-build
