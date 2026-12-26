@@ -677,7 +677,7 @@ pub fn mb_insert_dir(h0: &mb_hit_t, h1: &mb_hit_t, dist: &mut i64) -> i32 {
     (((h0.rev() as i32) << 1 | h1.rev() as i32) ^ if p0 < p1 { 0 } else { 3 }) as i32
 }
 
-/// Smallest insert-size standard deviation used for pair scoring. Upstream
+/// Insert-size standard deviation substituted for a zero (or NaN) one. Upstream
 /// allows 0, which makes `mb_pair_score` NaN (UPSTREAM_BUGS.md A5).
 pub const MIN_PE_STD: f64 = 1.0;
 
@@ -691,9 +691,11 @@ pub fn mb_pair_score(h0: &mb_hit_t, h1: &mb_hit_t, pes: &[mb_pestat_t; 4], match
         let p1 = h1.p.as_ref().expect("mb_pair_score requires h1->p");
         // Upstream divides by `std` unguarded; a zero std (`-I avg,0` or a
         // fixed-length library) gives 0/0 = NaN and a zero pair score.
-        // `mb_pestat` and `-I` already floor std at 1.0; this also covers
-        // API callers that set `pe_std <= 0`. `f64::max` maps NaN to 1.0.
-        let ns = (dist as f64 - pes[dir].avg) / pes[dir].std.max(MIN_PE_STD);
+        // `mb_pestat` and `-I` already floor a zero std; this also covers
+        // API callers that set `pe_std <= 0` or NaN. Positive values, even
+        // below 1, are used unchanged like upstream.
+        let std = if pes[dir].std > 0.0 { pes[dir].std } else { MIN_PE_STD };
+        let ns = (dist as f64 - pes[dir].avg) / std;
         return p0.dp_max as f64
             + p1.dp_max as f64
             + 0.721 * libm::erfc(ns.abs() * MB_SQRT1_2).mul_add(2.0, 0.0).ln() * match_sc as f64;
@@ -874,11 +876,6 @@ pub(crate) fn pestat<H: AsRef<[mb_hit_t]>>(
             }
         }
         r.std = (r.std / x as f64).sqrt();
-        // Upstream keeps std == 0 (p25 == p75, e.g. fixed-length fragments),
-        // which makes every pair score NaN (UPSTREAM_BUGS.md A5).
-        if r.std < MIN_PE_STD {
-            r.std = MIN_PE_STD;
-        }
         let orientation = ["FF", "FR", "RF", "RR"][d];
         diagln!(
             diag,
@@ -899,6 +896,14 @@ pub(crate) fn pestat<H: AsRef<[mb_hit_t]>>(
         }
         if r.lo < 1 {
             r.lo = 1;
+        }
+        // Upstream keeps std == 0 (p25 == p75, e.g. fixed-length fragments),
+        // which makes every pair score NaN (UPSTREAM_BUGS.md A5). Only that
+        // case is floored, and only after the message and the boundaries are
+        // computed from the measured value, so both still match upstream; a
+        // small positive std (near-fixed inserts) is kept as is.
+        if r.std.is_nan() || r.std <= 0.0 {
+            r.std = MIN_PE_STD;
         }
         let below = q.partition_point(|&dist| dist < r.lo as u64);
         let above = q.len() - q.partition_point(|&dist| dist <= r.hi as u64);
@@ -2724,6 +2729,39 @@ mod tests {
         assert!(s.is_finite() && s > 90.0, "score {s}");
         pes[1].std = f64::NAN;
         assert!(mb_pair_score(&hit[0][0], &hit[1][0], &pes, 2).is_finite());
+    }
+
+    #[test]
+    fn small_positive_insert_std_is_kept_like_upstream() {
+        // Near-fixed inserts: 16 pairs at 250 and 8 at 251 give std ~0.47.
+        // Upstream uses that value for the boundaries and the pair score;
+        // only a zero std is floored.
+        let mut opt = mb_opt_t::default();
+        crate::options::mb_opt_init(&mut opt);
+        let mut seg_off = Vec::new();
+        let mut seg_cnt = Vec::new();
+        let mut n_hit = Vec::new();
+        let mut hit = Vec::new();
+        for i in 0..24i64 {
+            seg_off.push((i * 2) as i32);
+            seg_cnt.push(2);
+            n_hit.extend([1, 1]);
+            let extra = i64::from(i % 3 == 0);
+            hit.push(vec![unique_hit(0, 1000 + i * 10, 1050 + i * 10, 0, 1, 50)]);
+            hit.push(vec![unique_hit(0, 1200 + i * 10, 1250 + i * 10 + extra, 1, 2, 50)]);
+        }
+        let mut pes = [mb_pestat_t::default(); 4];
+        mb_pestat((), &opt, 24, &seg_off, &seg_cnt, &n_hit, &hit, &mut pes);
+        assert_eq!(pes[1].failed, 0);
+        let std = (2.0f64 / 9.0).sqrt();
+        assert!((pes[1].std - std).abs() < 1e-12, "std {}", pes[1].std);
+        // A floored std of 1 would give lo = 246.
+        assert_eq!((pes[1].lo, pes[1].hi), (247, 254));
+        // dist 251 vs avg 250.33: scored with the measured std.
+        let s = mb_pair_score(&hit[0][0], &hit[1][0], &pes, 2);
+        let ns = (251.0 - pes[1].avg) / std;
+        let want = 100.0 + 0.721 * (2.0 * libm::erfc(ns.abs() * 0.707106781186547524401)).ln() * 2.0;
+        assert!((s - want).abs() < 1e-9, "score {s} want {want}");
     }
 
     #[test]
