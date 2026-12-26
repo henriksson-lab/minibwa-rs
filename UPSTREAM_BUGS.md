@@ -502,3 +502,24 @@ whenever that pair's extension is ≤ the other's.
 and exits 0. With c2's quality shorter than its sequence, the index holds only c1 (`n_ctg=1`,
 300 bp) and c2/c3 are silently missing.
 **Rust:** fails with an error (DECISIONS D29).
+
+### D9. Reads that span the junction of two adjacent contigs are unmapped (Reproduced)
+
+Two random 3 kb contigs `c1`, `c2`; reads made of the last x bp of c1 + the first 150-x bp of c2:
+```
+j30 / j75 / j120   ->  flag 4, unmapped (x = 30, 75, 120)
+ctl (inside c1)    ->  150M
+```
+The SMEM covers the whole read in the concatenated text and occurs once. `mb_seed_intv` only
+re-seeds SMEMs with more occurrences, and `process_batch` drops any occurrence that crosses a
+contig (`l2b_intv2cid < 0`), so the read has no anchors at all. With one mismatch at the junction
+the same read maps as primary + supplementary.
+**Rust:** fixed by splitting boundary-crossing occurrences into per-contig anchors (DECISIONS
+D22): j120 → `c1 120M30S` + supplementary `c2 120H30M`.
+
+### D10. `mb_align1_inv` uses linear instead of log gap costs for long reads (Code)
+
+`mb_align1_inv` passes `mb_is_sr_mode(...)` as `log_gap` to `mb_update_extra`, while `mb_align1`
+passes `!is_sr`; minimap2 passes "not short-read". Inversion hits in long-read mode therefore get
+a different `dp_max`.
+**Rust:** fixed (DECISIONS D26).

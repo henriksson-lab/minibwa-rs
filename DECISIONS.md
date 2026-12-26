@@ -97,7 +97,7 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
 - **D22**: A seed occurrence that crosses a contig, strand or bisulfite-copy
   boundary is split into per-contig anchors (each at least the minimum seed
   length) instead of dropped. Junction reads then map with soft clips plus a
-  supplementary record (UPSTREAM_BUGS: junction reads, see round-2 audit).
+  supplementary record (UPSTREAM_BUGS D9).
   *Alternative:* re-seed (more BWT work per read; it doesn't help unique
   junctions). *Why:* reads that don't cross a boundary are untouched. On a
   199-contig test reference every read that differed from upstream crossed a cut.
@@ -118,7 +118,7 @@ Format: **D<n> (round, date)**: decision. *Alternative:* … *Why:* …
   asserts here. *Alternative:* skip the anchor.
 - **D26**: `mb_align1_inv` uses log gap costs for long reads, as `mb_align1` and
   minimap2 do. This changes ms:i/md:i of inversion hits compared with upstream
-  (UPSTREAM_BUGS round-2 U3).
+  (UPSTREAM_BUGS D10).
 - **D27**: When the two-piece gap model degenerates (the pair that is cheaper for
   a one-base gap also has the smaller or equal extension), the single-affine
   kernel is used with that pair (UPSTREAM_BUGS D7). Output differs from upstream
