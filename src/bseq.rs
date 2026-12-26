@@ -109,8 +109,8 @@ impl From<&str> for mb_opt_str_t {
 pub struct mb_bseq1_t {
     pub l_seq: u64,
     pub id: u64,
-    pub name: Box<str>,
-    pub seq: Box<str>,
+    pub name: Box<[u8]>,
+    pub seq: Box<[u8]>,
     pub qual: Option<mb_opt_str_t>,
     pub comment: Option<mb_opt_str_t>,
 }
@@ -124,9 +124,9 @@ pub struct kvec_t<T> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct kseq_t {
-    pub name: String,
+    pub name: Vec<u8>,
     pub comment: Vec<u8>,
-    pub seq: String,
+    pub seq: Vec<u8>,
     pub qual: Vec<u8>,
 }
 
@@ -137,7 +137,7 @@ pub struct mb_bseq_file_s {
     reader: Box<dyn BufRead + Send>,
     pub(crate) is_regular_file: bool,
     pending_header: Option<(u8, Vec<u8>)>,
-    last_record_name: Option<String>,
+    last_record_name: Option<Vec<u8>>,
     eof: bool,
     pub parse_error: bool,
     pub parse_error_after: Option<String>,
@@ -157,8 +157,8 @@ pub fn kvec_t<T>() -> kvec_t<T> {
 }
 
 /// Original C static function `mb_qname_len` from `minibwa/bseq.h:26`.
-pub fn mb_qname_len(s: &str) -> i32 {
-    let b = s.as_bytes();
+pub fn mb_qname_len(s: &[u8]) -> i32 {
+    let b = s;
     let l = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     if l >= 3 && b[l - 1].is_ascii_digit() && b[l - 2] == b'/' {
         (l - 2) as i32
@@ -168,10 +168,10 @@ pub fn mb_qname_len(s: &str) -> i32 {
 }
 
 /// Original C static function `mb_qname_same` from `minibwa/bseq.h:33`.
-pub fn mb_qname_same(s1: &str, s2: &str) -> i32 {
+pub fn mb_qname_same(s1: &[u8], s2: &[u8]) -> i32 {
     let l1 = mb_qname_len(s1) as usize;
     let l2 = mb_qname_len(s2) as usize;
-    (l1 == l2 && s1.as_bytes()[..l1] == s2.as_bytes()[..l2]) as i32
+    (l1 == l2 && s1[..l1] == s2[..l2]) as i32
 }
 
 /// Original C global function `mb_bseq_open` from `minibwa/bseq.c:43`.
@@ -181,9 +181,15 @@ pub fn mb_bseq_open(fn_: Option<&str>) -> Option<mb_bseq_file_t> {
 
 /// Open a plain or gzip sequence file, or read from stdin when given `None` or `"-"`.
 pub fn try_mb_bseq_open(fn_: Option<&str>) -> io::Result<mb_bseq_file_t> {
+    try_mb_bseq_open_bytes(fn_.map(str::as_bytes))
+}
+
+/// Like [`try_mb_bseq_open`], with the file name given as raw bytes, as C
+/// receives it. On Unix, names that are not valid UTF-8 open as given.
+pub fn try_mb_bseq_open_bytes(fn_: Option<&[u8]>) -> io::Result<mb_bseq_file_t> {
     let (raw, is_regular_file): (Box<dyn Read + Send>, bool) = match fn_ {
-        Some(path) if cstr_path(path) != "-" => {
-            let file = File::open(cstr_path(path))?;
+        Some(path) if cstr_bytes(path) != b"-" => {
+            let file = File::open(crate::kommon::c_bytes_path(path))?;
             let is_regular_file = file.metadata().is_ok_and(|metadata| metadata.is_file());
             (Box::new(file), is_regular_file)
         }
@@ -213,9 +219,8 @@ fn open_bseq_reader(raw: Box<dyn Read + Send>) -> io::Result<mb_bseq_file_t> {
     })
 }
 
-fn cstr_path(path: &str) -> &str {
-    let bytes = path.as_bytes();
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+fn cstr_bytes(path: &[u8]) -> &[u8] {
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     &path[..end]
 }
 
@@ -242,15 +247,15 @@ fn kseq_to_bseq(ks: kseq_t, s: &mut mb_bseq1_t, with_qual: i32, with_comment: i3
             "[WARNING]\u{1b}[1;31m empty sequence name in the input.\u{1b}[0m"
         );
     }
-    s.name = ks.name.into_boxed_str();
-    let mut seq = ks.seq.into_bytes();
+    s.name = ks.name.into_boxed_slice();
+    let mut seq = ks.seq;
     for c in &mut seq {
         if *c == b'u' || *c == b'U' {
             *c -= 1;
         }
     }
     s.l_seq = seq.len() as u64;
-    s.seq = String::from_utf8(seq).unwrap().into_boxed_str();
+    s.seq = seq.into_boxed_slice();
     s.qual = if with_qual != 0 && !ks.qual.is_empty() {
         Some(mb_opt_str_t::from_bytes(&ks.qual))
     } else {
@@ -268,6 +273,18 @@ pub(crate) fn append_kseq_line(field: &mut Vec<u8>, line: &[u8]) {
     // kseq removes a trailing CR using the length of the accumulated field.
     if field.len() > 1 && field.last() == Some(&b'\r') {
         field.pop();
+    }
+}
+
+/// Append one sequence line the way `kseq_read` does: the first byte is
+/// consumed with `ks_getc` and the rest with `ks_getuntil2(..., append=1)`.
+/// When that first byte is the last byte of the stream, `ks_getuntil2`
+/// returns early without its trailing-CR trim, so a final lone `\r` is kept.
+pub(crate) fn append_kseq_seq_line(field: &mut Vec<u8>, line: &[u8]) {
+    if line.len() == 1 && line[0] != b'\n' {
+        field.push(line[0]);
+    } else {
+        append_kseq_line(field, line);
     }
 }
 
@@ -303,7 +320,7 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
         .iter()
         .position(|&c| is_kseq_space(c))
         .unwrap_or(header.len());
-    let name = String::from_utf8_lossy(&header[..split]).into_owned();
+    let name = header[..split].to_vec();
     let mut comment = Vec::new();
     if let Some(rest) = header.get(split + 1..) {
         append_kseq_line(&mut comment, rest);
@@ -329,14 +346,17 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
             plus_complete = Some(line.ends_with(b"\n"));
             break;
         }
-        append_kseq_line(&mut seq, &line);
+        append_kseq_seq_line(&mut seq, &line);
     }
     let validate = FALLIBLE && cfg!(feature = "validateinput");
     if validate && start_ch == b'@' && plus_complete.is_none() {
         fp.parse_error = true;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("FASTQ record '{name}' is missing the '+' separator"),
+            format!(
+                "FASTQ record '{}' is missing the '+' separator",
+                String::from_utf8_lossy(&name)
+            ),
         ));
     }
     let mut qual = Vec::new();
@@ -361,7 +381,10 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
             if validate {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("FASTQ record '{name}' is missing the quality line"),
+                    format!(
+                        "FASTQ record '{}' is missing the quality line",
+                        String::from_utf8_lossy(&name)
+                    ),
                 ));
             }
             return Ok(None);
@@ -372,7 +395,8 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "FASTQ record '{name}' has {} bases and {} quality bytes",
+                        "FASTQ record '{}' has {} bases and {} quality bytes",
+                        String::from_utf8_lossy(&name),
                         seq.len(),
                         qual.len()
                     ),
@@ -384,8 +408,7 @@ fn read_record<const FALLIBLE: bool>(fp: &mut mb_bseq_file_t) -> io::Result<Opti
     let rec = kseq_t {
         name,
         comment,
-        seq: String::from_utf8(seq)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        seq,
         qual,
     };
     fp.pos += 1;
@@ -507,7 +530,7 @@ fn read_chunk<const FALLIBLE: bool>(
                 fp.diag,
                 LEVEL_ALWAYS,
                 "[WARNING]\u{1b}[1;31m failed to parse the FASTA/FASTQ record next to '{}'. Continue anyway.\u{1b}[0m",
-                last.name
+                String::from_utf8_lossy(&last.name)
             );
         } else {
             diagln!(
@@ -616,7 +639,7 @@ mod tests {
         let mut reader = open_bseq_reader(Box::new(input)).unwrap();
         let records = try_mb_bseq_read(&mut reader, 100, 1, 0, 0, 0, 100).unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(&*records[0].seq, "ACGT");
+        assert_eq!(&*records[0].seq, b"ACGT");
         assert_eq!(records[0].qual.as_ref().unwrap().as_bytes(), b"!!##");
     }
 
@@ -651,11 +674,34 @@ mod tests {
     }
 
     #[test]
-    fn fallible_read_reports_invalid_sequence_encoding() {
-        let mut reader =
-            open_bseq_reader(Box::new(&b">read\nAC\xffT\n"[..])).expect("open fixture");
-        let error = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    fn non_utf8_sequence_and_name_bytes_are_kept_raw() {
+        let mut reader = open_bseq_reader(Box::new(&b">r\xe9ad\nAC\xffT\n>next\nACGT\n"[..]))
+            .expect("open fixture");
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).expect("read records");
+        assert_eq!(records.len(), 2);
+        assert_eq!(&*records[0].name, b"r\xe9ad");
+        assert_eq!(&*records[0].seq, b"AC\xffT");
+        assert_eq!(records[0].l_seq, 4);
+        assert_eq!(&*records[1].name, b"next");
+    }
+
+    #[test]
+    fn final_lone_carriage_return_in_sequence_is_kept_like_kseq() {
+        // kseq_read reads the first byte of a sequence line with ks_getc; at
+        // EOF ks_getuntil2 then returns before trimming the CR.
+        let mut reader = open_bseq_reader(Box::new(&b">a\nACGT\n\r"[..])).expect("open fixture");
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
+        assert_eq!(&*records[0].seq, b"ACGT\r");
+
+        // A longer last line without a newline still loses one CR.
+        let mut reader = open_bseq_reader(Box::new(&b">a\nACGT\nAC\r"[..])).expect("open fixture");
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
+        assert_eq!(&*records[0].seq, b"ACGTAC");
+
+        // A lone CR line followed by a newline is trimmed.
+        let mut reader = open_bseq_reader(Box::new(&b">a\nACGT\n\r\n"[..])).expect("open fixture");
+        let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
+        assert_eq!(&*records[0].seq, b"ACGT");
     }
 
     #[test]
@@ -663,7 +709,7 @@ mod tests {
         let mut reader =
             open_bseq_reader(Box::new(&b">read\x0bcomment\nACGT\n"[..])).expect("open fixture");
         let records = try_mb_bseq_read(&mut reader, 100, 0, 1, 0, 0, 100).expect("read sequence");
-        assert_eq!(&*records[0].name, "read");
+        assert_eq!(&*records[0].name, b"read");
         assert_eq!(records[0].comment.as_ref().unwrap().as_bytes(), b"comment");
     }
 
@@ -684,7 +730,7 @@ mod tests {
         let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).unwrap();
         assert_eq!(records.len(), 2);
         assert!(records[0].seq.is_empty());
-        assert_eq!(&*records[1].name, "next");
+        assert_eq!(&*records[1].name, b"next");
     }
 
     #[cfg(feature = "validateinput")]
@@ -722,22 +768,22 @@ mod tests {
         let mut reader = open_bseq_reader(Box::new(&b"@read\nACGT\n"[..])).expect("open fixture");
         let records = try_mb_bseq_read(&mut reader, 100, 0, 0, 0, 0, 100).expect("read sequence");
         assert_eq!(records.len(), 1);
-        assert_eq!(&*records[0].seq, "ACGT");
+        assert_eq!(&*records[0].seq, b"ACGT");
     }
 
     #[test]
     fn qname_helpers_strip_pair_suffixes() {
-        assert_eq!(mb_qname_len("read/1"), 4);
-        assert_eq!(mb_qname_len("read/x"), 6);
-        assert_eq!(mb_qname_same("read/1", "read/2"), 1);
-        assert_eq!(mb_qname_same("read/1", "readx/2"), 0);
+        assert_eq!(mb_qname_len(b"read/1"), 4);
+        assert_eq!(mb_qname_len(b"read/x"), 6);
+        assert_eq!(mb_qname_same(b"read/1", b"read/2"), 1);
+        assert_eq!(mb_qname_same(b"read/1", b"readx/2"), 0);
     }
 
     #[test]
     fn qname_helpers_stop_at_nul_like_strlen() {
-        assert_eq!(mb_qname_len("read\0hidden/1"), 4);
-        assert_eq!(mb_qname_same("read\0left/1", "read\0right/2"), 1);
-        assert_eq!(mb_qname_same("read1\0x", "read2\0x"), 0);
+        assert_eq!(mb_qname_len(b"read\0hidden/1"), 4);
+        assert_eq!(mb_qname_same(b"read\0left/1", b"read\0right/2"), 1);
+        assert_eq!(mb_qname_same(b"read1\0x", b"read2\0x"), 0);
     }
 
     #[test]
@@ -746,9 +792,9 @@ mod tests {
         let mut n = 0;
         let reads = mb_bseq_read(&mut fp, 1_000_000, 0, 1, 0, 1, 1_000_000, &mut n);
         assert_eq!(n, 1);
-        assert_eq!(&*reads[0].name, "chrM");
+        assert_eq!(&*reads[0].name, b"chrM");
         assert_eq!(reads[0].l_seq, 16569);
-        assert!(reads[0].seq.starts_with("GATCACAGGTCTATCACCCT"));
+        assert!(reads[0].seq.starts_with(b"GATCACAGGTCTATCACCCT"));
         assert_eq!(mb_bseq_eof(&fp), 1);
     }
 
@@ -777,9 +823,9 @@ mod tests {
         let mut n = 0;
         let reads = mb_bseq_read(&mut fp, 1_000_000, 0, 0, 0, 1, 1_000_000, &mut n);
         assert_eq!(n, 2);
-        assert_eq!(&*reads[0].name, "r0");
-        assert_eq!(&*reads[0].seq, "AC@GT+AC");
-        assert_eq!(&*reads[1].name, "r1");
+        assert_eq!(&*reads[0].name, b"r0");
+        assert_eq!(&*reads[0].seq, b"AC@GT+AC");
+        assert_eq!(&*reads[1].name, b"r1");
         let _ = std::fs::remove_file(path);
     }
 
@@ -794,7 +840,7 @@ mod tests {
         let mut n = 0;
         let reads = mb_bseq_read(&mut fp, 1_000_000, 0, 0, 0, 1, 1_000_000, &mut n);
         assert_eq!(n, 1);
-        assert_eq!(&*reads[0].seq, "AC\r");
+        assert_eq!(&*reads[0].seq, b"AC\r");
         let _ = std::fs::remove_file(path);
     }
 
@@ -809,7 +855,7 @@ mod tests {
         let mut n = 0;
         let reads = mb_bseq_read(&mut fp, 1_000_000, 1, 1, 0, 1, 1_000_000, &mut n);
         assert_eq!(n, 1);
-        assert_eq!(&*reads[0].name, "r0");
+        assert_eq!(&*reads[0].name, b"r0");
         assert_eq!(
             reads[0].comment.as_ref().unwrap().as_bytes(),
             b"comment\xff"
@@ -831,8 +877,8 @@ mod tests {
         let mut n = 0;
         let reads = mb_bseq_read(&mut fp, 1_000_000, 0, 0, 0, 1, 1_000_000, &mut n);
         assert_eq!(n, 1);
-        assert_eq!(&*reads[0].name, "r0");
-        assert_eq!(&*reads[0].seq, "ACGT");
+        assert_eq!(&*reads[0].name, b"r0");
+        assert_eq!(&*reads[0].seq, b"ACGT");
 
         let _ = std::fs::remove_file(path);
     }
@@ -848,7 +894,7 @@ mod tests {
         let mut n = 0;
         let reads = mb_bseq_read(&mut fp, 1_000_000, 1, 0, 0, 1, 1_000_000, &mut n);
         assert_eq!(n, 1);
-        assert_eq!(&*reads[0].seq, "ACGT");
+        assert_eq!(&*reads[0].seq, b"ACGT");
         assert_eq!(reads[0].qual.as_ref().unwrap().as_bytes(), b"!!!!");
         let _ = std::fs::remove_file(path);
     }
@@ -890,7 +936,7 @@ mod tests {
 
         let first = mb_bseq_read(&mut fp, 4, 1, 0, 0, 1, 4, &mut n);
         assert_eq!(n, 1);
-        assert_eq!(&*first[0].name, "good");
+        assert_eq!(&*first[0].name, b"good");
         assert!(!fp.parse_error);
 
         let second = mb_bseq_read(&mut fp, 4, 1, 0, 0, 1, 4, &mut n);

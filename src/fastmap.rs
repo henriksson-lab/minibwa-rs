@@ -1,12 +1,12 @@
 #![allow(unused_variables, dead_code, non_snake_case, non_camel_case_types)]
 
-use crate::bseq::{append_kseq_line, is_kseq_space};
+use crate::bseq::{append_kseq_seq_line, is_kseq_space};
 use crate::bwt::{
     mb_bwt_sa_batch, mb_bwt_smem, mb_bwt_smem_batch_ref_with_queue, mb_sai_t, mb_sai_v,
     mb_sai_v_clear, mb_smem_entry_ref, tiny_queue_t,
 };
 use crate::gzip::{open_maybe_gzip, DEFAULT_INPUT_BUFFER};
-use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
+use crate::ketopt::{ketopt, ketopt_t, ko_longopt_t};
 use crate::kommon::{kom_atoi, kstring_t, KOM_NT4_TABLE};
 use crate::l2bit::l2b_intv2cid;
 use crate::map_algo::{mb_idx_load, mb_idx_t};
@@ -35,15 +35,15 @@ pub(crate) struct RawKseqReader {
 
 impl RawKseqReader {
     pub(crate) fn open(path: &str) -> Option<Self> {
-        Self::try_open(path).ok()
+        Self::try_open(path.as_bytes()).ok()
     }
 
-    fn try_open(path: &str) -> io::Result<Self> {
-        let path = cstr_path(path);
-        let raw: Box<dyn Read + Send> = if path == "-" {
+    fn try_open(path: &[u8]) -> io::Result<Self> {
+        let path = cstr_bytes(path);
+        let raw: Box<dyn Read + Send> = if path == b"-" {
             Box::new(io::stdin())
         } else {
-            Box::new(File::open(path)?)
+            Box::new(File::open(crate::kommon::c_bytes_path(path))?)
         };
         let reader = open_maybe_gzip(raw, DEFAULT_INPUT_BUFFER)?;
         Ok(Self {
@@ -142,15 +142,14 @@ impl RawKseqReader {
                 }
                 break;
             }
-            append_kseq_line(&mut seq, &line);
+            append_kseq_seq_line(&mut seq, &line);
         }
         Ok(Some(RawKseqRecord { name, seq }))
     }
 }
 
-fn cstr_path(path: &str) -> &str {
-    let bytes = path.as_bytes();
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+fn cstr_bytes(path: &[u8]) -> &[u8] {
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     &path[..end]
 }
 
@@ -301,7 +300,7 @@ pub fn write_intv(
             } else {
                 let name = &idx.l2b.ctg[cid as usize].name;
                 ks_put_bytes(out, b"\t");
-                ks_put_c_bytes(out, name.as_bytes());
+                ks_put_c_bytes(out, name);
                 ks_put_bytes(out, if rev != 0 { b":-" } else { b":+" });
                 ks_put_i64(out, cst + 1);
             }
@@ -393,14 +392,29 @@ pub fn usage_fastmap(
 
 /// Original C global function `main_fastmap` from `minibwa/fastmap.c:73`.
 pub fn main_fastmap(argv: &[String]) -> (i32, String) {
-    main_fastmap_inner(argv, None)
+    main_fastmap_inner(&string_args_to_bytes(argv), None)
 }
 
 pub fn main_fastmap_write(argv: &[String], output_writer: &mut dyn Write) -> (i32, String) {
+    main_fastmap_inner(&string_args_to_bytes(argv), Some(output_writer))
+}
+
+/// `fastmap` with raw byte arguments, as the command-line dispatcher passes them.
+pub(crate) fn main_fastmap_write_bytes(
+    argv: &[Vec<u8>],
+    output_writer: &mut dyn Write,
+) -> (i32, String) {
     main_fastmap_inner(argv, Some(output_writer))
 }
 
-fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>) -> (i32, String) {
+fn string_args_to_bytes(argv: &[String]) -> Vec<Vec<u8>> {
+    argv.iter().map(|arg| arg.as_bytes().to_vec()).collect()
+}
+
+fn main_fastmap_inner(
+    argv: &[Vec<u8>],
+    mut output_writer: Option<&mut dyn Write>,
+) -> (i32, String) {
     let long_opts = [ko_longopt_t {
         name: Some("help".into()),
         has_arg: 0,
@@ -408,7 +422,7 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
     }];
     let argc = argv.len() as i32;
     let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut min_len = 19;
     let mut min_occ = 1;
     let mut max_size_out = 20;
@@ -419,13 +433,13 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
             break;
         }
         if c == 'l' as i32 {
-            min_len = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            min_len = kom_atoi(&String::from_utf8_lossy(o.arg.as_deref().unwrap_or(b"0")));
         } else if c == 's' as i32 {
-            min_occ = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            min_occ = kom_atoi(&String::from_utf8_lossy(o.arg.as_deref().unwrap_or(b"0")));
         } else if c == 'w' as i32 {
-            max_size_out = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            max_size_out = kom_atoi(&String::from_utf8_lossy(o.arg.as_deref().unwrap_or(b"0")));
         } else if c == 'b' as i32 {
-            max_seq = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            max_seq = kom_atoi(&String::from_utf8_lossy(o.arg.as_deref().unwrap_or(b"0")));
         } else if c == 901 {
             return usage_fastmap(true, min_len, min_occ, max_size_out, max_seq);
         }
@@ -442,8 +456,9 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
             "[ERROR] maximum coordinate interval size must be nonnegative\n".to_string(),
         );
     }
-    let prefix = cstr_path(&args[o.ind as usize]);
-    let Some(idx) = mb_idx_load(prefix, 0) else {
+    let prefix_bytes = cstr_bytes(&args[o.ind as usize]);
+    let prefix = String::from_utf8_lossy(prefix_bytes);
+    let Some(idx) = mb_idx_load(&crate::kommon::c_bytes_path(prefix_bytes), 0) else {
         return (1, format!("[ERROR] failed to load index '{prefix}'\n"));
     };
     if max_size_out > 0 && idx.bwt.sa.is_empty() {
@@ -452,8 +467,9 @@ fn main_fastmap_inner(argv: &[String], mut output_writer: Option<&mut dyn Write>
             format!("[ERROR] index '{prefix}' has no sampled suffix array\n"),
         );
     }
-    let reads_path = cstr_path(&args[o.ind as usize + 1]);
-    let mut fp = match RawKseqReader::try_open(reads_path) {
+    let reads_path_bytes = cstr_bytes(&args[o.ind as usize + 1]);
+    let reads_path = String::from_utf8_lossy(reads_path_bytes);
+    let mut fp = match RawKseqReader::try_open(reads_path_bytes) {
         Ok(fp) => fp,
         Err(error) => {
             return (
@@ -625,7 +641,7 @@ mod tests {
                 tot_len: 100,
                 n_ctg: 1,
                 ctg: vec![l2b_ctg_t {
-                    name: "ctg".to_string(),
+                    name: b"ctg".to_vec(),
                     len: 100,
                     off: 0,
                     ..Default::default()

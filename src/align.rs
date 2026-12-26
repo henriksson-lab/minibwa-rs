@@ -2566,7 +2566,7 @@ mod tests {
                 tot_len: 32,
                 n_ctg: 1,
                 ctg: vec![l2b_ctg_t {
-                    name: "ctg".to_string(),
+                    name: b"ctg".to_vec(),
                     len: 32,
                     off: 0,
                     ..Default::default()

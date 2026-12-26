@@ -779,7 +779,16 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let packed = dir.join(std::ffi::OsStr::from_bytes(b"ref\xff.pac"));
         let output = dir.join(std::ffi::OsStr::from_bytes(b"ref\xfe.raw"));
-        std::fs::write(&packed, [0x1b, 0, 0]).expect("write PAC");
+        match std::fs::write(&packed, [0x1b, 0, 0]) {
+            Ok(()) => {}
+            // macOS APFS refuses file names that are not valid UTF-8.
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("skipping: the file system rejects non-UTF-8 file names ({error})");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(error) => panic!("write PAC: {error}"),
+        }
 
         mb_bwtgen(&packed, &output, 64).expect("build BWT with raw filename bytes");
         let index = crate::bwt::mb_bwt_load_raw(&output).expect("read generated BWT");

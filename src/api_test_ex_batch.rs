@@ -15,17 +15,11 @@ pub fn process_batch(
     tbuf: Option<&mut mb_tbuf_t>,
     n_seq: i32,
     qlen: &[i32],
-    seq: &[Box<str>],
-    name: &[Box<str>],
+    seq: &[Box<[u8]>],
+    name: &[Box<[u8]>],
 ) -> String {
-    let raw_name = name
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .collect::<Vec<_>>();
-    String::from_utf8_lossy(&process_batch_bytes(
-        opt, idx, tbuf, n_seq, qlen, seq, name, &raw_name,
-    ))
-    .into_owned()
+    String::from_utf8_lossy(&process_batch_bytes(opt, idx, tbuf, n_seq, qlen, seq, name))
+        .into_owned()
 }
 
 pub fn process_batch_bytes(
@@ -34,11 +28,10 @@ pub fn process_batch_bytes(
     tbuf: Option<&mut mb_tbuf_t>,
     n_seq: i32,
     qlen: &[i32],
-    seq: &[Box<str>],
-    name: &[Box<str>],
-    raw_name: &[Vec<u8>],
+    seq: &[Box<[u8]>],
+    name: &[Box<[u8]>],
 ) -> Vec<u8> {
-    try_process_batch_bytes(opt, idx, tbuf, n_seq, qlen, seq, name, raw_name).unwrap_or_default()
+    try_process_batch_bytes(opt, idx, tbuf, n_seq, qlen, seq, name).unwrap_or_default()
 }
 
 /// Run the batch example's mapping and formatting, returning invalid input errors.
@@ -48,18 +41,10 @@ pub fn try_process_batch_bytes(
     tbuf: Option<&mut mb_tbuf_t>,
     n_seq: i32,
     qlen: &[i32],
-    seq: &[Box<str>],
-    name: &[Box<str>],
-    raw_name: &[Vec<u8>],
+    seq: &[Box<[u8]>],
+    name: &[Box<[u8]>],
 ) -> std::io::Result<Vec<u8>> {
-    if n_seq < 0
-        || n_seq as usize
-            > qlen
-                .len()
-                .min(seq.len())
-                .min(name.len())
-                .min(raw_name.len())
-    {
+    if n_seq < 0 || n_seq as usize > qlen.len().min(seq.len()).min(name.len()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "batch size exceeds the supplied reads or names",
@@ -82,12 +67,9 @@ pub fn try_process_batch_bytes(
     for k in 0..n_seq as usize {
         for h in hit[k].iter().take(n_hit[k] as usize) {
             let strand = if h.rev() != 0 { '-' } else { '+' };
-            write_c_bytes(
-                &mut out,
-                raw_name.get(k).map(Vec::as_slice).unwrap_or_default(),
-            );
+            write_c_bytes(&mut out, &name[k]);
             let _ = write!(out, "\t{}\t{}\t{}\t{}\t", qlen[k], h.qs, h.qe, strand);
-            write_c_str(&mut out, mb_idx_ctg_name(idx, h.tid as i32).unwrap_or("*"));
+            write_c_bytes(&mut out, mb_idx_ctg_name(idx, h.tid as i32).unwrap_or(b"*"));
             let _ = write!(
                 out,
                 "\t{}\t{}\t{}\t{}\t{}\t{}\tcg:Z:",
@@ -135,31 +117,13 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
     let mut qlen = Vec::new();
     let mut seq = Vec::new();
     let mut name = Vec::new();
-    let mut raw_name = Vec::new();
     while let Some(s) = fp.read() {
         qlen.push(s.seq.len() as i32);
-        seq.push(
-            String::from_utf8_lossy(AsRef::<[u8]>::as_ref(&s.seq))
-                .into_owned()
-                .into_boxed_str(),
-        );
-        name.push(
-            String::from_utf8_lossy(AsRef::<[u8]>::as_ref(&s.name))
-                .into_owned()
-                .into_boxed_str(),
-        );
-        raw_name.push(s.name);
+        seq.push(s.seq.into_boxed_slice());
+        name.push(s.name.into_boxed_slice());
         if seq.len() >= opt.sb_seq as usize {
-            let result = try_process_batch_bytes(
-                &opt,
-                &idx,
-                None,
-                seq.len() as i32,
-                &qlen,
-                &seq,
-                &name,
-                &raw_name,
-            );
+            let result =
+                try_process_batch_bytes(&opt, &idx, None, seq.len() as i32, &qlen, &seq, &name);
             match result {
                 Ok(batch) => out.extend_from_slice(&batch),
                 Err(error) => return (1, format!("{error}\n").into_bytes()),
@@ -167,20 +131,11 @@ pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
             qlen.clear();
             seq.clear();
             name.clear();
-            raw_name.clear();
         }
     }
     if !seq.is_empty() {
-        let result = try_process_batch_bytes(
-            &opt,
-            &idx,
-            None,
-            seq.len() as i32,
-            &qlen,
-            &seq,
-            &name,
-            &raw_name,
-        );
+        let result =
+            try_process_batch_bytes(&opt, &idx, None, seq.len() as i32, &qlen, &seq, &name);
         match result {
             Ok(batch) => out.extend_from_slice(&batch),
             Err(error) => return (1, format!("{error}\n").into_bytes()),
@@ -195,10 +150,6 @@ fn write_c_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&bytes[..end]);
 }
 
-fn write_c_str(out: &mut Vec<u8>, text: &str) {
-    write_c_bytes(out, text.as_bytes());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,18 +159,13 @@ mod tests {
         let idx = mb_idx_load("minibwa/chrM-human", 0).unwrap();
         let mut opt = mb_opt_t::default();
         mb_opt_init(&mut opt);
-        let seq = ["ACGT".into()];
-        let name = ["read".into()];
-        let raw_name = [b"read".to_vec()];
+        let seq: [Box<[u8]>; 1] = [b"ACGT"[..].into()];
+        let name: [Box<[u8]>; 1] = [b"read"[..].into()];
         for (n_seq, len) in [(-1, 4), (2, 4), (1, 5)] {
             let err =
-                try_process_batch_bytes(&opt, &idx, None, n_seq, &[len], &seq, &name, &raw_name)
-                    .unwrap_err();
+                try_process_batch_bytes(&opt, &idx, None, n_seq, &[len], &seq, &name).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(
-                process_batch_bytes(&opt, &idx, None, n_seq, &[len], &seq, &name, &raw_name,)
-                    .is_empty()
-            );
+            assert!(process_batch_bytes(&opt, &idx, None, n_seq, &[len], &seq, &name).is_empty());
         }
     }
 
@@ -271,7 +217,7 @@ mod tests {
     #[test]
     fn api_ex_batch_target_name_output_stops_at_nul_like_printf() {
         let mut out = Vec::new();
-        write_c_str(&mut out, "chr\0hidden");
+        write_c_bytes(&mut out, b"chr\0hidden");
         assert_eq!(out, b"chr");
     }
 }

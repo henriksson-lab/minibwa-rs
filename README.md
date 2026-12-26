@@ -2,6 +2,7 @@
 
 This is a Rust translation of minibwa at [upstream commit `18bd00aaa868`](https://github.com/lh3/minibwa/commit/18bd00aaa868529c9dc5357a59d767d17d5da44a) (0.7-r429).
 
+* 2026-12-26: 0.4.0: read names and sequences, reference names, and command-line arguments are raw bytes, so non-UTF-8 input flows through as in C. API change: `mb_bseq1_t::name`/`seq` are `Box<[u8]>`, `l2b_ctg_t::name`/`comm` are `Vec<u8>`/`Option<Vec<u8>>`, and the mapping functions take byte slices for queries and names.
 * 2026-12-15: Updated the Rust crate to 0.3.0 and ported upstream through r429.
 * 2026-08-04: Updated to latest minibwa, 0.6
 * 2026-08-01: CI added; fix for dependency
@@ -100,7 +101,7 @@ and is disabled unless the `bin` feature is requested.
 
 ```toml
 [dependencies]
-minibwa-rs = "0.3"
+minibwa-rs = "0.4"
 ```
 
 To build or install the CLI binary with mimalloc, enable the `bin` feature:
@@ -208,7 +209,7 @@ feature and pass an argv vector including the executable name:
 
 ```toml
 [dependencies]
-minibwa-rs = { version = "0.3", features = ["cli"] }
+minibwa-rs = { version = "0.4", features = ["cli"] }
 ```
 
 ```rust
@@ -235,6 +236,11 @@ If the application already decodes reads, pass owned batches to
 output pipeline as the CLI. Keep mates adjacent in each batch and return an
 empty batch at EOF. Enable prefetch for finite inputs to overlap decoding,
 alignment, and output.
+
+As in C, sequence data is handled as raw bytes rather than text. The read name
+and sequence in `bseq::mb_bseq1_t` (`name`, `seq`) are `Box<[u8]>`. Reference
+names and comments in `l2bit::l2b_ctg_t` are `Vec<u8>`. `map_algo::mb_map` and
+`mb_map_batch` take queries and names as `&[u8]`.
 
 ```rust
 use minibwa_rs::{map_algo::mb_idx_load, map_main::try_mb_map_file_write, options};

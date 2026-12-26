@@ -21,6 +21,43 @@ pub struct timezone {
     pub tz_dsttime: i32,
 }
 
+/// Raw bytes of an OS string, as C sees `argv` entries and file names.
+///
+/// On Unix this is lossless. Elsewhere, where OS strings are not byte
+/// strings, invalid sequences are replaced with U+FFFD.
+pub fn os_str_bytes(s: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        match s.to_string_lossy() {
+            std::borrow::Cow::Borrowed(text) => std::borrow::Cow::Borrowed(text.as_bytes()),
+            std::borrow::Cow::Owned(text) => std::borrow::Cow::Owned(text.into_bytes()),
+        }
+    }
+}
+
+/// A file name from raw bytes, cut at the first NUL like a C string.
+///
+/// On Unix this keeps every byte. Elsewhere bytes that are not valid UTF-8
+/// are replaced with U+FFFD.
+pub fn c_bytes_path(bytes: &[u8]) -> std::path::PathBuf {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let bytes = &bytes[..end];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(bytes).into()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8_lossy(bytes).into_owned().into()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct kstring_t {
     pub l: usize,

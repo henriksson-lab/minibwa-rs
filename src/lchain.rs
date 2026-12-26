@@ -636,7 +636,7 @@ mod tests {
             n_ctg: 1,
             m_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "ctg".to_string(),
+                name: b"ctg".to_vec(),
                 comm: None,
                 len: 1000,
                 off: 0,
@@ -701,7 +701,7 @@ mod tests {
             n_ctg: 1,
             m_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "ctg".to_string(),
+                name: b"ctg".to_vec(),
                 comm: None,
                 len: 1000,
                 off: 0,
@@ -711,7 +711,7 @@ mod tests {
         l2b.n_ctg = 2;
         l2b.tot_len = 2000;
         l2b.ctg.push(l2b_ctg_t {
-            name: "ctg2".to_string(),
+            name: b"ctg2".to_vec(),
             comm: None,
             len: 1000,
             off: 1000,

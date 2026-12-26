@@ -10,11 +10,13 @@ pub const ko_no_argument: i32 = 0;
 pub const ko_required_argument: i32 = 1;
 pub const ko_optional_argument: i32 = 2;
 
+/// Parser state. `A` is the argument type: `String`, or `Vec<u8>` for raw
+/// byte arguments such as non-UTF-8 command lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ketopt_t {
+pub struct ketopt_t<A = String> {
     pub ind: i32,
     pub opt: i32,
-    pub arg: Option<String>,
+    pub arg: Option<A>,
     pub longidx: i32,
     pub erri: i32,
     pub i: i32,
@@ -29,23 +31,62 @@ pub struct ko_longopt_t {
     pub val: i32,
 }
 
-pub static KETOPT_INIT: ketopt_t = ketopt_t {
-    ind: 1,
-    opt: 0,
-    arg: None,
-    longidx: -1,
-    erri: -1,
-    i: 1,
-    pos: 0,
-    n_args: 0,
-};
+pub static KETOPT_INIT: ketopt_t = ketopt_t::init();
 
-fn c_strlen_bytes(s: &str) -> usize {
-    s.as_bytes().iter().position(|&c| c == 0).unwrap_or(s.len())
+impl<A> ketopt_t<A> {
+    /// The initial parser state, `KETOPT_INIT` for any argument type.
+    pub const fn init() -> Self {
+        ketopt_t {
+            ind: 1,
+            opt: 0,
+            arg: None,
+            longidx: -1,
+            erri: -1,
+            i: 1,
+            pos: 0,
+            n_args: 0,
+        }
+    }
+}
+
+/// A command-line argument that `ketopt` can parse: its bytes, and a way to
+/// build an option argument from a byte range of it.
+pub trait KoArg: Clone {
+    fn ko_bytes(&self) -> &[u8];
+    fn ko_from_bytes(bytes: &[u8]) -> Self;
+}
+
+impl KoArg for String {
+    fn ko_bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    fn ko_from_bytes(bytes: &[u8]) -> Self {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+impl KoArg for Vec<u8> {
+    fn ko_bytes(&self) -> &[u8] {
+        self
+    }
+
+    fn ko_from_bytes(bytes: &[u8]) -> Self {
+        bytes.to_vec()
+    }
+}
+
+fn c_strlen_bytes<S: AsRef<[u8]> + ?Sized>(s: &S) -> usize {
+    let s = s.as_ref();
+    s.iter().position(|&c| c == 0).unwrap_or(s.len())
+}
+
+fn c_prefix(s: &[u8]) -> &[u8] {
+    &s[..c_strlen_bytes(s)]
 }
 
 /// Original C static function `ketopt_permute` from `minibwa/ketopt.h:27`.
-pub fn ketopt_permute(argv: &mut [String], j: i32, n: i32) {
+pub fn ketopt_permute<A: Clone>(argv: &mut [A], j: i32, n: i32) {
     let mut k = 0;
     let p = argv[j as usize].clone();
     while k < n {
@@ -79,10 +120,10 @@ pub fn ketopt_permute(argv: &mut [String], j: i32, n: i32) {
 /// long option; ':' if an option argument is missing
 ///
 /// Original C static function `ketopt` from `minibwa/ketopt.h:56`.
-pub fn ketopt(
-    s: &mut ketopt_t,
+pub fn ketopt<A: KoArg>(
+    s: &mut ketopt_t<A>,
     argc: i32,
-    argv: &mut [String],
+    argv: &mut [A],
     permute: i32,
     ostr: &str,
     longopts: Option<&[ko_longopt_t]>,
@@ -90,7 +131,7 @@ pub fn ketopt(
     let mut opt: i32;
     if permute != 0 {
         while s.i < argc {
-            let a = argv[s.i as usize].as_bytes();
+            let a = argv[s.i as usize].ko_bytes();
             if a.first() == Some(&b'-') && a.get(1) != Some(&b'\0') && a.len() > 1 {
                 break;
             }
@@ -107,8 +148,7 @@ pub fn ketopt(
         return -1;
     }
     let cur = argv[s.i as usize].clone();
-    let cur_len = c_strlen_bytes(&cur);
-    let cur_b = &cur.as_bytes()[..cur_len];
+    let cur_b = c_prefix(cur.ko_bytes());
     if cur_b.first() != Some(&b'-') || cur_b.get(1).is_none() {
         s.ind = s.i - s.n_args;
         return -1;
@@ -129,7 +169,7 @@ pub fn ketopt(
             while j < cur_b.len() && cur_b[j] != b'=' {
                 j += 1;
             }
-            let query = &cur[2..j];
+            let query = &cur_b[2..j];
             let mut n_exact = 0;
             let mut n_partial = 0;
             let mut exact_idx = 0usize;
@@ -140,7 +180,7 @@ pub fn ketopt(
                 };
                 let name_len = c_strlen_bytes(name);
                 let name_c = &name.as_bytes()[..name_len];
-                if name_c.starts_with(query.as_bytes()) {
+                if name_c.starts_with(query) {
                     if name_len == query.len() {
                         n_exact += 1;
                         exact_idx = k;
@@ -168,13 +208,12 @@ pub fn ketopt(
                 opt = o.val;
                 s.longidx = o_idx as i32;
                 if j < cur_b.len() && cur_b[j] == b'=' {
-                    s.arg = Some(cur[j + 1..cur_len].to_string());
+                    s.arg = Some(A::ko_from_bytes(&cur_b[j + 1..]));
                 }
                 if o.has_arg == ko_required_argument && j == cur_b.len() {
                     if s.i < argc - 1 {
                         s.i += 1;
-                        let arg_len = c_strlen_bytes(&argv[s.i as usize]);
-                        s.arg = Some(argv[s.i as usize][..arg_len].to_string());
+                        s.arg = Some(A::ko_from_bytes(c_prefix(argv[s.i as usize].ko_bytes())));
                     } else {
                         opt = ':' as i32;
                     }
@@ -196,13 +235,12 @@ pub fn ketopt(
                 if s.pos as usize >= cur_b.len() {
                     if s.i < argc - 1 {
                         s.i += 1;
-                        let arg_len = c_strlen_bytes(&argv[s.i as usize]);
-                        s.arg = Some(argv[s.i as usize][..arg_len].to_string());
+                        s.arg = Some(A::ko_from_bytes(c_prefix(argv[s.i as usize].ko_bytes())));
                     } else {
                         opt = ':' as i32;
                     }
                 } else {
-                    s.arg = Some(cur[s.pos as usize..cur_len].to_string());
+                    s.arg = Some(A::ko_from_bytes(&cur_b[s.pos as usize..]));
                 }
                 s.pos = -1;
             }
@@ -211,7 +249,7 @@ pub fn ketopt(
             opt = '?' as i32;
         }
     }
-    let active_len = c_strlen_bytes(&argv[s.i as usize]);
+    let active_len = c_strlen_bytes(argv[s.i as usize].ko_bytes());
     if s.pos < 0 || s.pos as usize >= active_len {
         s.i += 1;
         s.pos = 0;

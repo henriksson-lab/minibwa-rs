@@ -1063,7 +1063,7 @@ mod tests {
         assert_eq!(main_fa2bit(&args).0, 0);
         let loaded = l2b_load(&l2b).expect("load generated l2b");
         assert_eq!(loaded.tot_len, 12);
-        assert_eq!(loaded.ctg[0].name, "ctg");
+        assert_eq!(loaded.ctg[0].name, b"ctg");
 
         let args = vec![
             "genbwt".to_string(),

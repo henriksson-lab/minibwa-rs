@@ -106,17 +106,33 @@ pub fn usage_getref(to_stdout: bool) -> (i32, String) {
 }
 
 pub fn main_getref_write<W: Write>(argv: &[String], writer: &mut W) -> (i32, String) {
+    let argv = argv
+        .iter()
+        .map(|arg| arg.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    main_getref_write_bytes(&argv, writer)
+}
+
+/// `getref` with raw byte arguments, as the command-line dispatcher passes them.
+pub(crate) fn main_getref_write_bytes<W: Write>(argv: &[Vec<u8>], writer: &mut W) -> (i32, String) {
     let Some(path) = argv.get(1) else {
         return usage_getref(false);
     };
-    let Some(l2b) = l2b_load(path) else {
+    let Some(l2b) = l2b_load(crate::kommon::c_bytes_path(path)) else {
         return (
             1,
-            format!("[ERROR] failed to load the long-2bit reference '{path}'\n"),
+            format!(
+                "[ERROR] failed to load the long-2bit reference '{}'\n",
+                String::from_utf8_lossy(path)
+            ),
         );
     };
     for (i, ctg) in l2b.ctg.iter().take(l2b.n_ctg as usize).enumerate() {
-        if let Err(error) = writeln!(writer, ">{}", ctg.name) {
+        let header = writer
+            .write_all(b">")
+            .and_then(|()| writer.write_all(&ctg.name))
+            .and_then(|()| writer.write_all(b"\n"));
+        if let Err(error) = header {
             return (1, format!("[ERROR] failed to write reference: {error}\n"));
         }
         let mut seq = vec![0u8; ctg.len as usize];

@@ -36,8 +36,8 @@ fn append_cstr_bytes(s: &mut kstring_t, bytes: &[u8]) {
 }
 
 #[inline(always)]
-fn append_cstr_str(s: &mut kstring_t, text: &str) {
-    append_cstr_bytes(s, text.as_bytes());
+fn append_cstr_str<S: AsRef<[u8]> + ?Sized>(s: &mut kstring_t, text: &S) {
+    append_cstr_bytes(s, text.as_ref());
 }
 
 #[inline(always)]
@@ -187,8 +187,9 @@ pub fn mb_fmt_paf(
 }
 
 /// Original C static function `mb_escape` from `minibwa/format.c:52`.
-pub fn mb_escape(s: &str) -> String {
-    let b = cstr_str(s).as_bytes();
+pub fn mb_escape<S: AsRef<[u8]> + ?Sized>(s: &S) -> Vec<u8> {
+    let b = s.as_ref();
+    let b = &b[..cstr_len(b)];
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0usize;
     while i < b.len() {
@@ -208,11 +209,11 @@ pub fn mb_escape(s: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Original C static function `sam_write_rg_line` from `minibwa/format.c:66`.
-pub fn sam_write_rg_line(str_: &mut kstring_t, s: Option<&str>) -> i32 {
+pub fn sam_write_rg_line(str_: &mut kstring_t, s: Option<&[u8]>) -> i32 {
     match write_rg_line(str_, s) {
         Ok(_) => 0,
         Err(error) => {
@@ -229,43 +230,45 @@ fn report_rg_error(error: &str) {
 
 /// Write the escaped read-group line. On failure, returns the C diagnostic,
 /// which the caller reports at the error verbosity level.
-fn write_rg_line(str_: &mut kstring_t, s: Option<&str>) -> Result<Option<String>, &'static str> {
+fn write_rg_line(str_: &mut kstring_t, s: Option<&[u8]>) -> Result<Option<Vec<u8>>, &'static str> {
     let Some(s) = s else {
         return Ok(None);
     };
-    let s = cstr_str(s);
-    if !s.starts_with("@RG") {
+    let s = &s[..cstr_len(s)];
+    if !s.starts_with(b"@RG") {
         return Err("[ERROR] the read group line is not started with @RG");
     }
-    if s.as_bytes().contains(&b'\t') {
+    if s.contains(&b'\t') {
         return Err(
             "[ERROR] the read group line contained literal <tab> characters -- replace with escaped tabs: \\t",
         );
     }
     let rg_line = mb_escape(s);
-    let Some(id_start0) = rg_line.find("\tID:") else {
+    let Some(id_start0) = rg_line.windows(4).position(|w| w == b"\tID:") else {
         return Err("[ERROR] no ID within the read group line");
     };
     let id_start = id_start0 + 4;
     let id_end = rg_line[id_start..]
-        .find(|c| c == '\t' || c == '\n')
+        .iter()
+        .position(|&c| c == b'\t' || c == b'\n')
         .map(|x| id_start + x)
         .unwrap_or(rg_line.len());
     if id_end - id_start + 1 > 256 {
         return Err("[ERROR] @RG:ID is longer than 255 characters");
     }
-    kom_sprintf_lite(str_, "%s\n", &[kom_sprintf_arg::s(&rg_line)]);
+    append_cstr_bytes(str_, &rg_line);
+    append_byte(str_, b'\n');
     let id = &rg_line[id_start..id_end];
-    Ok((!id.is_empty()).then(|| id.to_owned()))
+    Ok((!id.is_empty()).then(|| id.to_vec()))
 }
 
 /// Original C global function `mb_fmt_sam_hdr` from `minibwa/format.c:101`.
 pub fn mb_fmt_sam_hdr(
     str_: &mut kstring_t,
     idx: Option<&l2b_t>,
-    rg: Option<&str>,
+    rg: Option<&[u8]>,
     ver: Option<&str>,
-    argv: &[&str],
+    argv: &[&[u8]],
 ) -> i32 {
     match mb_fmt_sam_hdr_with_rg(str_, idx, rg, ver, argv) {
         Ok(_) => 0,
@@ -279,22 +282,19 @@ pub fn mb_fmt_sam_hdr(
 pub(crate) fn mb_fmt_sam_hdr_with_rg(
     str_: &mut kstring_t,
     idx: Option<&l2b_t>,
-    rg: Option<&str>,
+    rg: Option<&[u8]>,
     ver: Option<&str>,
-    argv: &[&str],
-) -> Result<Option<String>, &'static str> {
+    argv: &[&[u8]],
+) -> Result<Option<Vec<u8>>, &'static str> {
     str_.l = 0;
     kom_sprintf_lite(str_, "@HD\tVN:1.6\tSO:unsorted\tGO:query\n", &[]);
     if let Some(idx) = idx {
         for ctg in &idx.ctg[..idx.n_ctg as usize] {
-            kom_sprintf_lite(
-                str_,
-                "@SQ\tSN:%s\tLN:%ld\n",
-                &[
-                    kom_sprintf_arg::s(&ctg.name),
-                    kom_sprintf_arg::ld(ctg.len as i64),
-                ],
-            );
+            append_bytes(str_, b"@SQ\tSN:");
+            append_cstr_str(str_, &ctg.name);
+            append_bytes(str_, b"\tLN:");
+            append_i64(str_, ctg.len as i64);
+            append_byte(str_, b'\n');
         }
     }
     let rg_id = write_rg_line(str_, rg);
@@ -305,7 +305,8 @@ pub(crate) fn mb_fmt_sam_hdr_with_rg(
     if argv.len() > 1 {
         kom_sprintf_lite(str_, "\tCL:minibwa", &[]);
         for arg in argv {
-            kom_sprintf_lite(str_, " %s", &[kom_sprintf_arg::s(arg)]);
+            append_byte(str_, b' ');
+            append_cstr_bytes(str_, arg);
         }
     }
     kom_sprintf_lite(str_, "\n", &[]);
@@ -467,7 +468,7 @@ pub fn mb_fmt_sam_with_rg(
     opt: &mb_opt_t,
     seg_idx: i32,
     mate_qlen: i32,
-    rg_id: Option<&str>,
+    rg_id: Option<&[u8]>,
 ) {
     assert!(n_seg == 1 || n_seg == 2);
     let n_h = n_hit[seg_idx as usize];
@@ -599,7 +600,7 @@ pub fn mb_fmt_sam_with_rg(
         kom_sprintf_lite(s, "\t*\t0\t0\t", &[]);
     }
 
-    let seq = t.seq.as_bytes();
+    let seq = &t.seq[..];
     if let Some(r) = r {
         if (flag & 0x900) == 0 || (opt.flag & MB_F_SUPP_SOFT) != 0 {
             sam_write_sq(s, seq, t.l_seq as i32, r.rev() as i32, r.rev() as i32);
@@ -643,7 +644,8 @@ pub fn mb_fmt_sam_with_rg(
     }
 
     if let Some(rg_id) = rg_id.filter(|id| !id.is_empty()) {
-        kom_sprintf_lite(s, "\tRG:Z:%s", &[kom_sprintf_arg::s(rg_id)]);
+        append_bytes(s, b"\tRG:Z:");
+        append_cstr_bytes(s, rg_id);
     }
     if n_seg > 2 {
         kom_sprintf_lite(s, "\tFI:i:%d", &[kom_sprintf_arg::d(seg_idx)]);
@@ -819,7 +821,7 @@ pub(crate) fn mb_format_with_rg(
     opt: &mb_opt_t,
     seg_idx: i32,
     mate_qlen: i32,
-    rg_id: Option<&str>,
+    rg_id: Option<&[u8]>,
 ) {
     if (opt.flag & MB_F_PAF) == 0 {
         mb_fmt_sam_with_rg(
@@ -868,7 +870,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chrM".to_string(),
+                name: b"chrM".to_vec(),
                 len: 16569,
                 ..Default::default()
             }],
@@ -876,8 +878,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 8,
-            name: "read1".into(),
-            seq: "ACGTACGT".into(),
+            name: b"read1"[..].into(),
+            seq: b"ACGTACGT"[..].into(),
             comment: Some("rl:i:8".into()),
             ..Default::default()
         };
@@ -929,7 +931,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr1".to_string(),
+                name: b"chr1".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -937,8 +939,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 4,
-            name: "q1".into(),
-            seq: "ACGT".into(),
+            name: b"q1"[..].into(),
+            seq: b"ACGT"[..].into(),
             ..Default::default()
         };
         let mut extra = mb_extra_t {
@@ -997,7 +999,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr1".to_string(),
+                name: b"chr1".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -1005,8 +1007,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 4,
-            name: "q1".into(),
-            seq: "ACGT".into(),
+            name: b"q1"[..].into(),
+            seq: b"ACGT"[..].into(),
             qual: Some("!!!!".into()),
             comment: Some(crate::bseq::mb_opt_str_t::from_bytes(b"cc:Z:\xff")),
             ..Default::default()
@@ -1056,7 +1058,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr\0hidden".to_string(),
+                name: b"chr\0hidden".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -1064,8 +1066,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 4,
-            name: "q\0hidden".into(),
-            seq: "ACGT".into(),
+            name: b"q\0hidden"[..].into(),
+            seq: b"ACGT"[..].into(),
             qual: Some("!!!!".into()),
             comment: Some(crate::bseq::mb_opt_str_t::from_bytes(b"cc:Z:ok\0hidden")),
             ..Default::default()
@@ -1133,7 +1135,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr1".to_string(),
+                name: b"chr1".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -1143,9 +1145,9 @@ mod tests {
         let ret = mb_fmt_sam_hdr(
             &mut out,
             Some(&l2b),
-            Some("@RG\\tID:grp1\\tSM:sample"),
+            Some(&b"@RG\\tID:grp1\\tSM:sample"[..]),
             Some("0.0-test"),
-            &["minibwa", "mem", "ref.fa", "reads.fq"],
+            &[b"minibwa", b"mem", b"ref.fa", b"reads.fq"],
         );
         let got = String::from_utf8_lossy(&out.s[..out.l]);
         assert_eq!(ret, 0);
@@ -1157,17 +1159,45 @@ mod tests {
     }
 
     #[test]
+    fn sam_header_writes_raw_reference_names_read_group_and_argv() {
+        let l2b = l2b_t {
+            n_ctg: 1,
+            ctg: vec![l2b_ctg_t {
+                name: b"chr\xe9".to_vec(),
+                len: 7,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut out = kstring_t::default();
+        let rg_id = mb_fmt_sam_hdr_with_rg(
+            &mut out,
+            Some(&l2b),
+            Some(&b"@RG\\tID:g\xe9"[..]),
+            None,
+            &[b"map", b"r\xfe.fa"],
+        )
+        .unwrap();
+        assert_eq!(rg_id.as_deref(), Some(&b"g\xe9"[..]));
+        assert_eq!(
+            &out.s[..out.l],
+            b"@HD\tVN:1.6\tSO:unsorted\tGO:query\n@SQ\tSN:chr\xe9\tLN:7\n@RG\tID:g\xe9\n\
+              @PG\tID:minibwa\tPN:minibwa\tCL:minibwa map r\xfe.fa\n"
+        );
+    }
+
+    #[test]
     fn sam_read_group_line_uses_c_string_boundary() {
         let mut out = kstring_t::default();
         let ret = sam_write_rg_line(
             &mut out,
-            Some("@RG\\tID:grp1\0\\tSM:hidden\tliteral-tab-after-nul"),
+            Some(&b"@RG\\tID:grp1\0\\tSM:hidden\tliteral-tab-after-nul"[..]),
         );
         assert_eq!(ret, 0);
         assert_eq!(&out.s[..out.l], b"@RG\tID:grp1\n");
 
         out.l = 0;
-        let ret = sam_write_rg_line(&mut out, Some("@RG\0\\tID:hidden"));
+        let ret = sam_write_rg_line(&mut out, Some(&b"@RG\0\\tID:hidden"[..]));
         assert_eq!(ret, -1);
     }
 
@@ -1176,7 +1206,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr1".to_string(),
+                name: b"chr1".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -1184,8 +1214,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 6,
-            name: "q1".into(),
-            seq: "ACGTAA".into(),
+            name: b"q1"[..].into(),
+            seq: b"ACGTAA"[..].into(),
             qual: Some("abcdef".into()),
             ..Default::default()
         };
@@ -1227,7 +1257,7 @@ mod tests {
             &opt_with_flag(0),
             0,
             0,
-            Some("grp2"),
+            Some(b"grp2"),
         );
         let got = String::from_utf8_lossy(&out.s[..out.l]);
         assert!(got.starts_with("q1\t16\tchr1\t10\t42\t1S4M1S\t*\t0\t0\tTTACGT\tfedcba"));
@@ -1250,8 +1280,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 6,
-            name: "q1".into(),
-            seq: "ACGTAA".into(),
+            name: b"q1"[..].into(),
+            seq: b"ACGTAA"[..].into(),
             ..Default::default()
         };
         let mut primary = mb_hit_t {
@@ -1291,7 +1321,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr1".to_string(),
+                name: b"chr1".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -1299,8 +1329,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 4,
-            name: "q1".into(),
-            seq: "ACGT".into(),
+            name: b"q1"[..].into(),
+            seq: b"ACGT"[..].into(),
             qual: Some("!!!!".into()),
             ..Default::default()
         };
@@ -1400,7 +1430,7 @@ mod tests {
         let l2b = l2b_t {
             n_ctg: 1,
             ctg: vec![l2b_ctg_t {
-                name: "chr1".to_string(),
+                name: b"chr1".to_vec(),
                 len: 100,
                 ..Default::default()
             }],
@@ -1408,8 +1438,8 @@ mod tests {
         };
         let read = mb_bseq1_t {
             l_seq: 4,
-            name: "q1".into(),
-            seq: "ACGT".into(),
+            name: b"q1"[..].into(),
+            seq: b"ACGT"[..].into(),
             ..Default::default()
         };
         let hit = mb_hit_t {
