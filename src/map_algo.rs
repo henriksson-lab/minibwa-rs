@@ -9,7 +9,7 @@ use crate::kommon::KOM_NT4_TABLE;
 use crate::l2bit::{l2b_load, l2b_load_mmap, l2b_meth_convert, l2b_meth_t, l2b_t};
 use crate::lchain::{mb128_t, mb_anchor_t, mb_lchain_dp, radix_sort_mb128x};
 use crate::mbpriv::{
-    mb_cstr_prefix, mb_hash64, mb_hash_str, mb_is_sr_mode, KOM_DBG_FLAG, MB_DBG_ANCHOR,
+    mb_cstr_bytes, mb_hash64, mb_hash_str, mb_is_sr_mode, KOM_DBG_FLAG, MB_DBG_ANCHOR,
     MB_DBG_QNAME, MB_DBG_SEED,
 };
 use crate::options::{
@@ -436,10 +436,12 @@ mod tests {
 
     #[test]
     fn debug_qname_helpers_use_c_string_boundaries() {
-        assert_eq!(dbg_qname_or_star(Some(b"read\0hidden")), "read");
-        assert_eq!(dbg_qname_or_star(None), "*");
-        assert_eq!(dbg_qname_printf(Some(b"read\0hidden")), "read");
-        assert_eq!(dbg_qname_printf(None), "(null)");
+        assert_eq!(dbg_qname_or_star(Some(b"read\0hidden")), b"read");
+        assert_eq!(dbg_qname_or_star(None), b"*");
+        assert_eq!(dbg_qname_printf(Some(b"read\0hidden")), b"read");
+        assert_eq!(dbg_qname_printf(None), b"(null)");
+        // Non-UTF-8 bytes are kept, not replaced with U+FFFD.
+        assert_eq!(dbg_qname_or_star(Some(b"r\xff\0x")), b"r\xff");
     }
 
     #[test]
@@ -518,6 +520,70 @@ mod tests {
         assert!(mb_idx_load(prefix.to_str().unwrap(), 0).is_none());
         assert!(mb_idx_load_mmap(prefix.to_str().unwrap(), 0, 0).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_spanning_adjacent_contigs_is_mapped_with_clipping() {
+        // Upstream leaves such reads unmapped: the read matches the
+        // concatenated text uniquely in full, and that occurrence crosses the
+        // contig boundary and was dropped (DECISIONS.md).
+        let dir = std::env::temp_dir().join(format!("minibwa_rs_junction_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut x = 12345u64;
+        let mut base = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            b"ACGT"[(x >> 33) as usize & 3]
+        };
+        let c1: Vec<u8> = (0..3000).map(|_| base()).collect();
+        let c2: Vec<u8> = (0..3000).map(|_| base()).collect();
+        let mut fa = b">c1\n".to_vec();
+        fa.extend_from_slice(&c1);
+        fa.extend_from_slice(b"\n>c2\n");
+        fa.extend_from_slice(&c2);
+        fa.push(b'\n');
+        let fa_path = dir.join("two.fa");
+        let prefix = dir.join("two");
+        std::fs::write(&fa_path, fa).unwrap();
+        let args = [
+            "index".to_string(),
+            fa_path.to_string_lossy().into_owned(),
+            prefix.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(crate::index::main_index(&args).0, 0);
+        let idx = mb_idx_load(prefix.to_str().unwrap(), 0).expect("load index");
+        let mut opt = mb_opt_t::default();
+        mb_opt_init(&mut opt);
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&c| match c {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    _ => b'A',
+                })
+                .collect()
+        };
+        for (k, rev) in [(120usize, false), (75, false), (30, false), (120, true)] {
+            let mut read = c1[c1.len() - k..].to_vec();
+            read.extend_from_slice(&c2[..150 - k]);
+            if rev {
+                read = rc(&read);
+            }
+            let mut n_hit = 0;
+            let hits = mb_map(&opt, &idx, 150, &read, 0, &mut n_hit, None, Some(b"j"));
+            let hits = &hits[..n_hit as usize];
+            // Each part is found on its own contig with its exact extent.
+            let part = |tid: i64, ts: i64, len: i64| {
+                hits.iter()
+                    .any(|h| h.tid == tid && h.ts == ts && h.te == ts + len && (h.qe - h.qs) as i64 == len)
+            };
+            assert!(part(0, 3000 - k as i64, k as i64), "k={k} rev={rev} {hits:?}");
+            assert!(part(1, 0, 150 - k as i64), "k={k} rev={rev} {hits:?}");
+            let primary = hits.iter().find(|h| h.id == h.parent).unwrap();
+            assert_eq!(primary.tid, if k >= 75 { 0 } else { 1 }, "k={k}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1829,29 +1895,42 @@ pub fn mb_set_mapq(
 }
 
 /// Original C static function `mb_dbg_seed` from `minibwa/map-algo.c:513`.
-fn dbg_qname_or_star(qname: Option<&[u8]>) -> std::borrow::Cow<'_, str> {
-    qname.map_or(std::borrow::Cow::Borrowed("*"), mb_cstr_prefix)
+fn dbg_qname_or_star(qname: Option<&[u8]>) -> &[u8] {
+    qname.map_or(b"*", mb_cstr_bytes)
 }
 
-fn dbg_qname_printf(qname: Option<&[u8]>) -> std::borrow::Cow<'_, str> {
-    qname.map_or(std::borrow::Cow::Borrowed("(null)"), mb_cstr_prefix)
+fn dbg_qname_printf(qname: Option<&[u8]>) -> &[u8] {
+    qname.map_or(b"(null)", mb_cstr_bytes)
+}
+
+/// Writes one debug line to stderr; names are raw bytes (up to a NUL) like
+/// C's `%s`, not lossily converted to UTF-8. Write errors are ignored like
+/// C's unchecked `fprintf(stderr, ...)`.
+fn dbg_write(line: &[u8]) {
+    use std::io::Write;
+    let _ = io::stderr().lock().write_all(line);
 }
 
 pub fn mb_dbg_seed(n: i64, u: &[mb_sai_t], qname: Option<&[u8]>) {
+    use std::io::Write;
     let name = dbg_qname_or_star(qname);
     for p in u.iter().take(n as usize) {
-        eprintln!(
-            "SD\t{}\t{}\t{}\t{}",
-            name,
+        let mut l = b"SD\t".to_vec();
+        l.extend_from_slice(name);
+        let _ = writeln!(
+            l,
+            "\t{}\t{}\t{}",
             (p.info >> 32) as i32,
             p.info as u32 as i32,
             p.size as i64
         );
+        dbg_write(&l);
     }
 }
 
 /// Original C static function `mb_dbg_anchor` from `minibwa/map-algo.c:522`.
 pub fn mb_dbg_anchor(idx: &mb_idx_t, qlen: i32, n: i64, a: &[mb_anchor_t], qname: Option<&[u8]>) {
+    use std::io::Write;
     let name = dbg_qname_or_star(qname);
     for ai in a.iter().take(n as usize) {
         let rid = (ai.sid >> 1) as usize;
@@ -1863,15 +1942,12 @@ pub fn mb_dbg_anchor(idx: &mb_idx_t, qlen: i32, n: i64, a: &[mb_anchor_t], qname
         };
         let ts = ai.tpos + 1 - ai.len as i64;
         let strand = if rev != 0 { '-' } else { '+' };
-        eprintln!(
-            "AC\t{}\t{}\t{}\t{}\t{}\t{}",
-            name,
-            qs,
-            strand,
-            mb_cstr_prefix(&idx.l2b.ctg[rid].name),
-            ts,
-            ai.len
-        );
+        let mut l = b"AC\t".to_vec();
+        l.extend_from_slice(name);
+        let _ = write!(l, "\t{qs}\t{strand}\t");
+        l.extend_from_slice(mb_cstr_bytes(&idx.l2b.ctg[rid].name));
+        let _ = writeln!(l, "\t{}\t{}", ts, ai.len);
+        dbg_write(&l);
     }
 }
 
@@ -1890,7 +1966,10 @@ pub fn mb_map_sai(
     const MIN_RECHAIN_LEN: i32 = 1000;
     const MIN_RECHAIN_RATIO: f64 = 0.1;
     if (KOM_DBG_FLAG.load(Ordering::Relaxed) & MB_DBG_QNAME) != 0 {
-        eprintln!("QN\t{}", dbg_qname_printf(qname));
+        let mut l = b"QN\t".to_vec();
+        l.extend_from_slice(dbg_qname_printf(qname));
+        l.push(b'\n');
+        dbg_write(&l);
     }
     *n_hit_ = 0;
     // Public entry point: reject an inconsistent query length up front

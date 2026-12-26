@@ -448,7 +448,43 @@ fn radix_sort_mb_anchor_by_tpos(a: &mut [mb_anchor_t]) {
     }
 }
 
+/// End (exclusive) of the contig run containing text position `x` in the
+/// BWT text: forward strand then reverse complement (`2 * tot_len`), or the
+/// four bisulfite copies (`4 * tot_len`) when `meth`. Every contig, strand and
+/// copy boundary of the text is the end of one such run. `None` if `x` is
+/// outside the text.
+fn text_ctg_end(l2b: &l2b_t, x: u64, meth: bool) -> Option<u64> {
+    let t = l2b.tot_len;
+    if t == 0 || x >= t.checked_mul(if meth { 4 } else { 2 })? {
+        return None;
+    }
+    let (copy, local, rev) = if meth {
+        let copy = x / t;
+        (copy, x - copy * t, copy >= 2)
+    } else {
+        (0, x % t, x >= t)
+    };
+    let base = if meth { copy * t } else if rev { t } else { 0 };
+    // Forward-strand position of the base at `x`.
+    let s = if rev { t - 1 - local } else { local };
+    let ctg = &l2b.ctg[..(l2b.n_ctg as usize).min(l2b.ctg.len())];
+    let i = ctg.partition_point(|c| c.off <= s).checked_sub(1)?;
+    let c = &ctg[i];
+    if s >= c.off + c.len {
+        return None;
+    }
+    Some(base + if rev { t - c.off } else { c.off + c.len })
+}
+
 /// Original C static function `process_batch` from `minibwa/seed.c:175`.
+///
+/// Divergence (DECISIONS.md): upstream drops an occurrence whose text interval
+/// crosses a contig (or strand/copy) boundary. A read spanning the junction of
+/// two contigs adjacent in the FASTA then matches the concatenated text as one
+/// unique SMEM, which is never re-seeded, so the read is left with no anchors
+/// and is unmapped. Here such an occurrence is clipped at the boundaries into
+/// per-contig exact matches, each kept if at least `min_len` long. Occurrences
+/// inside one contig are handled exactly as upstream.
 pub fn process_batch(
     km: (),
     idx: &mb_idx_t,
@@ -457,62 +493,88 @@ pub fn process_batch(
     b: &[(i64, i64)],
     a: &mut [u64],
     sa_batch: &mut Vec<(u64, u64)>,
+    min_len: i32,
     qlen: i32,
     mt: l2b_meth_t,
     u: &mb_sai_v,
     v: &mut mb_anchor_v,
 ) {
+    // Adds the anchor for text interval [st, st+len) matching the query at
+    // [qs, qs+len). Returns false if the interval is not within one contig.
+    let push = |v: &mut mb_anchor_v, st: u64, qs: i32, len: i32| -> bool {
+        let mut rev = 0;
+        let mut cst = 0i64;
+        let tid = if mt != l2b_meth_t::L2B_METH_NONE {
+            let mut mt_anchor = l2b_meth_t::L2B_METH_NONE;
+            let tid = l2b_intv2cid_meth(
+                &idx.l2b,
+                st,
+                st + len as u64,
+                &mut mt_anchor,
+                &mut cst,
+                &mut rev,
+            );
+            if tid < 0 {
+                return false;
+            }
+            // R1(C2T): keep c2t_f(copy0) and g2a_r(copy2); R2(G2A): keep
+            // g2a_f(copy1) and c2t_r(copy3)
+            if (mt_anchor == mt) != (rev == 0) {
+                return true;
+            }
+            tid
+        } else {
+            let tid = l2b_intv2cid(&idx.l2b, st, st + len as u64, &mut cst, &mut rev);
+            if tid < 0 {
+                return false;
+            }
+            tid
+        };
+        rev = (rev != 0) as i32;
+        let ctg = &idx.l2b.ctg[tid as usize];
+        v.a.push(mb_anchor_t {
+            sid: ((tid as i32) << 1) | rev,
+            len,
+            qpos: if rev != 0 {
+                qlen - 1 - qs
+            } else {
+                qs + len - 1
+            },
+            flag: 0,
+            flt: 0,
+            tpos: (ctg.off * 2 + ctg.len * rev as u64) as i64 + cst + len as i64 - 1,
+        });
+        v.n += 1;
+        true
+    };
     for k in 0..m as usize {
         a[k] = b[k].0 as u64;
     }
     mb_bwt_sa_batch_with_scratch(km, &idx.bwt, m as i64, a, sa_batch);
+    let meth = mt != l2b_meth_t::L2B_METH_NONE;
     for k in 0..m as usize {
         let p = aux[b[k].1 as usize];
         for j in p.0..p.1 {
             let qs = (u.a[j as usize].info >> 32) as i32;
             let qe = u.a[j as usize].info as u32 as i32;
             let len = qe - qs;
-            let mut rev = 0;
-            let mut cst = 0i64;
-            let tid = if mt != l2b_meth_t::L2B_METH_NONE {
-                let mut mt_anchor = l2b_meth_t::L2B_METH_NONE;
-                let tid = l2b_intv2cid_meth(
-                    &idx.l2b,
-                    a[k],
-                    a[k] + len as u64,
-                    &mut mt_anchor,
-                    &mut cst,
-                    &mut rev,
-                );
-                if tid < 0 {
-                    continue;
+            if len <= 0 || push(v, a[k], qs, len) {
+                continue;
+            }
+            // Crosses a boundary: clip into per-contig pieces.
+            let (st, en) = (a[k], a[k] + len as u64);
+            let mut x = st;
+            while x < en {
+                let Some(e) = text_ctg_end(&idx.l2b, x, meth) else {
+                    break;
+                };
+                let e = e.min(en);
+                let piece = (e - x) as i32;
+                if piece >= min_len.max(1) {
+                    push(v, x, qs + (x - st) as i32, piece);
                 }
-                if (mt_anchor == mt) != (rev == 0) {
-                    continue;
-                }
-                tid
-            } else {
-                let tid = l2b_intv2cid(&idx.l2b, a[k], a[k] + len as u64, &mut cst, &mut rev);
-                if tid < 0 {
-                    continue;
-                }
-                tid
-            };
-            rev = (rev != 0) as i32;
-            let ctg = &idx.l2b.ctg[tid as usize];
-            v.a.push(mb_anchor_t {
-                sid: ((tid as i32) << 1) | rev,
-                len,
-                qpos: if rev != 0 {
-                    qlen - 1 - qs
-                } else {
-                    qs + len - 1
-                },
-                flag: 0,
-                flt: 0,
-                tpos: (ctg.off * 2 + ctg.len * rev as u64) as i64 + cst + len as i64 - 1,
-            });
-            v.n += 1;
+                x = e;
+            }
         }
     }
     v.m = v.a.capacity() as i64;
@@ -671,7 +733,17 @@ pub fn mb_anchor_with_scratch(
         }
         i += 1;
     }
-    let m_a = max_occ.max(BATCH_SIZE) as usize;
+    // A batch holds at most max(BATCH_SIZE, min(size, max_occ)) entries: it is
+    // flushed before an interval that would overflow BATCH_SIZE is added.
+    // Upstream allocates max(max_occ, BATCH_SIZE) words, which with a huge
+    // `-c` (e.g. 1g) costs gigabytes of untouched-in-C but zeroed-in-Rust
+    // memory; size from the intervals actually present instead.
+    let m_a = aux
+        .iter()
+        .map(|p| u.a[p.0 as usize].size.min(max_occ_u) as usize)
+        .max()
+        .unwrap_or(0)
+        .max(BATCH_SIZE as usize);
     // Grow-only: `process_batch` writes `a[..m]` before reading it, so stale
     // contents never leak and there is no need to zero-fill per read.
     if a.len() < m_a {
@@ -682,7 +754,7 @@ pub fn mb_anchor_with_scratch(
     for (i, p) in aux.iter().enumerate() {
         let q = &u.a[p.0 as usize];
         if q.size as usize + b.len() > BATCH_SIZE as usize {
-            process_batch(km, idx, aux, b.len() as i32, b, a, sa_batch, qlen, mt, u, v);
+            process_batch(km, idx, aux, b.len() as i32, b, a, sa_batch, min_len, qlen, mt, u, v);
             b.clear();
         }
         if q.size <= max_occ as u64 {
@@ -704,7 +776,7 @@ pub fn mb_anchor_with_scratch(
         }
         assert!(b.len() <= m_a);
     }
-    process_batch(km, idx, aux, b.len() as i32, b, a, sa_batch, qlen, mt, u, v);
+    process_batch(km, idx, aux, b.len() as i32, b, a, sa_batch, min_len, qlen, mt, u, v);
 
     let mut seed_ratio = 1.0f64;
     if mt != l2b_meth_t::L2B_METH_NONE && v.n > 0 {
@@ -973,6 +1045,92 @@ mod tests {
         let mut a = vec![u64::MAX; 1000];
         assert_eq!(run(&mut a), fresh);
         assert_eq!(a.len(), 1000);
+    }
+
+    #[test]
+    fn anchor_scratch_is_sized_from_intervals_not_max_occ() {
+        // `-c 1g` used to zero-fill a gigaword buffer per thread.
+        let idx = mb_idx_load("minibwa/chrM-human", 0).expect("load idx");
+        let seq = b"GATCACAGGTCTATCACCCTATTAACCACTCACGGGAGCTCTCCATGCAT"
+            .iter()
+            .map(|&c| match c {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                _ => 3,
+            })
+            .collect::<Vec<_>>();
+        let run = |max_occ: i32, a: &mut Vec<u64>| {
+            let mut u = mb_sai_v::default();
+            mb_seed_intv((), &idx.bwt, seq.len() as i32, &seq, 19, 10, &mut u);
+            let max_size = u.a[..u.n].iter().map(|q| q.size).max().unwrap();
+            let mut v = mb_anchor_v::default();
+            let (mut aux, mut sa, mut b) = (Vec::new(), Vec::new(), Vec::new());
+            mb_anchor_with_scratch(
+                (),
+                &idx,
+                &mut u,
+                19,
+                seq.len() as i32,
+                &seq,
+                l2b_meth_t::L2B_METH_NONE,
+                max_occ,
+                &mut v,
+                &mut aux,
+                a,
+                &mut sa,
+                &mut b,
+            );
+            (v.a, max_size)
+        };
+        let mut a = Vec::new();
+        let (huge, max_size) = run(i32::MAX, &mut a);
+        assert_eq!(a.len(), (max_size as usize).max(20));
+        let (normal, _) = run(250, &mut Vec::new());
+        assert_eq!(huge, normal);
+    }
+
+    #[test]
+    fn text_contig_runs_cover_strands_and_bisulfite_copies() {
+        use crate::l2bit::l2b_ctg_t;
+        let ctg = |off, len| l2b_ctg_t {
+            name: b"c".to_vec().into(),
+            comm: None,
+            len,
+            off,
+        };
+        // An empty contig between the two must not create a run.
+        let l2b = l2b_t {
+            tot_len: 15,
+            n_ctg: 3,
+            ctg: vec![ctg(0, 10), ctg(10, 0), ctg(10, 5)],
+            ..Default::default()
+        };
+        let plain = [(0, 10), (9, 10), (10, 15), (14, 15), (15, 20), (19, 20), (20, 30), (29, 30)];
+        for (x, e) in plain {
+            assert_eq!(text_ctg_end(&l2b, x, false), Some(e), "x={x}");
+        }
+        assert_eq!(text_ctg_end(&l2b, 30, false), None);
+        let meth = [(0, 10), (10, 15), (15, 25), (25, 30), (30, 35), (35, 45), (45, 50), (50, 60)];
+        for (x, e) in meth {
+            assert_eq!(text_ctg_end(&l2b, x, true), Some(e), "x={x}");
+        }
+        assert_eq!(text_ctg_end(&l2b, 60, true), None);
+        // Every run lies in one contig, so clipped pieces always resolve.
+        let (mut cst, mut rev, mut mt) = (0, 0, l2b_meth_t::L2B_METH_NONE);
+        let mut x = 0;
+        while let Some(e) = text_ctg_end(&l2b, x, false) {
+            assert!(l2b_intv2cid(&l2b, x, e, &mut cst, &mut rev) >= 0, "x={x}");
+            x = e;
+        }
+        assert_eq!(x, 30);
+        x = 0;
+        while let Some(e) = text_ctg_end(&l2b, x, true) {
+            assert!(l2b_intv2cid_meth(&l2b, x, e, &mut mt, &mut cst, &mut rev) >= 0, "x={x}");
+            x = e;
+        }
+        assert_eq!(x, 60);
+        assert_eq!(text_ctg_end(&l2b_t::default(), 0, false), None);
     }
 
     #[test]
