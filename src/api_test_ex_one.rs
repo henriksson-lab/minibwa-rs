@@ -7,22 +7,21 @@ use crate::options::{mb_opt_init, mb_opt_t};
 use std::io::Write;
 
 /// Original C global function `main` from `minibwa/api-test/ex-one.c:9`.
-pub fn main(argv: &[String]) -> (i32, String) {
-    let (status, out) = main_bytes(argv);
-    (status, String::from_utf8_lossy(&out).into_owned())
-}
-
-pub fn main_bytes(argv: &[String]) -> (i32, Vec<u8>) {
+///
+/// Arguments are raw bytes (`String`, `&str` and `Vec<u8>` all work).
+/// Returns the status and the output bytes; read and reference names are
+/// passed through unchanged.
+pub fn main<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     let mut opt = mb_opt_t::default();
     mb_opt_init(&mut opt);
     if argv.len() < 3 {
         return (1, b"Usage: mbmap-sgl <idxPrefix> <query.fa>\n".to_vec());
     }
-    let mut fp = match RawKseqReader::open(&argv[2]) {
-        Some(fp) => fp,
-        None => return (1, Vec::new()),
+    let mut fp = match RawKseqReader::try_open(argv[2].as_ref()) {
+        Ok(fp) => fp,
+        Err(_) => return (1, Vec::new()),
     };
-    let idx = match mb_idx_load(&argv[1], 0) {
+    let idx = match mb_idx_load(&crate::kommon::c_bytes_path(argv[1].as_ref()), 0) {
         Some(idx) => idx,
         None => return (1, Vec::new()),
     };
@@ -88,7 +87,7 @@ mod tests {
         ];
         let (status, out) = main(&argv);
         assert_eq!(status, 0);
-        assert!(out.contains("\tcg:Z:"));
+        assert!(out.windows(6).any(|w| w == b"\tcg:Z:"));
     }
 
     #[test]
@@ -109,7 +108,7 @@ mod tests {
             "minibwa/chrM-human".to_string(),
             reads.to_string_lossy().into_owned(),
         ];
-        let (status, out) = main_bytes(&argv);
+        let (status, out) = main(&argv);
         assert_eq!(status, 0);
         assert!(out
             .windows(b"raw\xff-name\t".len())

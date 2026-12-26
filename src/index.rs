@@ -4,8 +4,8 @@ use crate::bwt::{
     mb_bwt_gen_sa, mb_bwt_init_from_raw, mb_bwt_load, mb_bwt_load_raw, mb_bwt_t, try_mb_bwt_save,
 };
 use crate::bwtgen::mb_bwtgen;
-use crate::ketopt::{ketopt, ko_longopt_t, KETOPT_INIT};
-use crate::kommon::{kom_atoi, kom_atol, kom_parse_num};
+use crate::ketopt::{ketopt, ketopt_t, ko_longopt_t};
+use crate::kommon::{c_bytes_path, kom_atoi, kom_atol, kom_parse_num};
 use crate::l2bit::{
     l2b_get0, l2b_load, l2b_t, try_l2b_import, try_l2b_save, try_l2b_save_pac,
     try_l2b_save_pac_meth,
@@ -32,35 +32,66 @@ fn use_parallel_index_post(n_thread: i32, len: usize) -> bool {
     n_thread > 1 && len >= (1 << 20) && rayon::current_thread_index().is_some()
 }
 
-fn c_arg(s: &str) -> &str {
-    s.split_once('\0').map_or(s, |(prefix, _)| prefix)
+fn c_arg(s: &[u8]) -> &[u8] {
+    let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+    &s[..end]
 }
 
-fn index_input_error(path: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("could not read input '{path}'"),
-    )
+fn arg_bytes<A: AsRef<[u8]>>(argv: &[A]) -> Vec<Vec<u8>> {
+    argv.iter().map(|arg| arg.as_ref().to_vec()).collect()
 }
 
-fn import_reference(path: &str, seed: u64) -> io::Result<l2b_t> {
-    try_l2b_import(path, seed).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not read input '{path}': {error}"),
-        )
+fn arg_text(arg: Option<&[u8]>) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(arg.unwrap_or(b"0"))
+}
+
+/// An index command error message. Kept as raw bytes so file names that are
+/// not valid UTF-8 are reported unchanged.
+struct IndexError(Vec<u8>);
+
+impl From<io::Error> for IndexError {
+    fn from(error: io::Error) -> Self {
+        IndexError(error.to_string().into_bytes())
+    }
+}
+
+fn index_message(parts: &[&[u8]]) -> IndexError {
+    IndexError(parts.concat())
+}
+
+fn index_input_error(path: &[u8]) -> IndexError {
+    index_message(&[b"could not read input '", path, b"'"])
+}
+
+fn import_reference(path: &[u8], seed: u64) -> Result<l2b_t, IndexError> {
+    try_l2b_import(c_bytes_path(path), seed).map_err(|error| {
+        index_message(&[
+            b"could not read input '",
+            path,
+            b"': ",
+            error.to_string().as_bytes(),
+        ])
     })
 }
 
-fn index_output_error(path: &str, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("could not write '{path}': {error}"))
+fn index_output_error(path: &[u8], error: io::Error) -> IndexError {
+    index_message(&[b"could not write '", path, b"': ", error.to_string().as_bytes()])
 }
 
-fn index_command_result(command: &str, result: io::Result<()>) -> (i32, String) {
+fn index_command_result(command: &str, result: Result<(), IndexError>) -> (i32, Vec<u8>) {
     match result {
-        Ok(()) => (0, String::new()),
-        Err(error) => (1, format!("[E::{command}] {error}\n")),
+        Ok(()) => (0, Vec::new()),
+        Err(IndexError(message)) => {
+            let mut out = format!("[E::{command}] ").into_bytes();
+            out.extend_from_slice(&message);
+            out.push(b'\n');
+            (1, out)
+        }
     }
+}
+
+fn usage_bytes((ret, text): (i32, String)) -> (i32, Vec<u8>) {
+    (ret, text.into_bytes())
 }
 
 fn sa_sample_shift(sa_bit: i32) -> io::Result<u32> {
@@ -82,29 +113,27 @@ fn alloc_index_buffer<T: Default + Clone>(len: usize) -> io::Result<Vec<T>> {
 }
 
 fn build_low_memory_bwt(
-    reference_path: &str,
-    output_path: &str,
+    reference_path: &[u8],
+    output_path: &[u8],
     reference: &l2b_t,
     block_size: i64,
     methylation: bool,
-) -> io::Result<()> {
+) -> Result<(), IndexError> {
+    let reference_file = c_bytes_path(reference_path);
     let pac = if methylation {
-        try_l2b_save_pac_meth(reference_path, reference, 1)
+        try_l2b_save_pac_meth(&reference_file, reference, 1)
     } else {
-        try_l2b_save_pac(reference_path, reference, 1)
+        try_l2b_save_pac(&reference_file, reference, 1)
     };
     let build = pac
         .map_err(|error| index_output_error(reference_path, error))
         .and_then(|()| {
-            mb_bwtgen(
-                std::path::Path::new(reference_path),
-                std::path::Path::new(output_path),
-                block_size,
-            )
+            mb_bwtgen(&reference_file, &c_bytes_path(output_path), block_size)
+                .map_err(IndexError::from)
         });
     // The low-memory builder temporarily uses the .l2b path for its PAC input.
     // Restore the reference even when construction of the BWT fails.
-    let restore = try_l2b_save(reference_path, reference)
+    let restore = try_l2b_save(&reference_file, reference)
         .map_err(|error| index_output_error(reference_path, error));
     build.and(restore)
 }
@@ -584,7 +613,7 @@ pub fn usage_fa2bit(to_stdout: bool, seed: u64) -> (i32, String) {
 }
 
 /// Original C global function `main_fa2bit` from `minibwa/index.c:56`.
-pub fn main_fa2bit(argv: &[String]) -> (i32, String) {
+pub fn main_fa2bit<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     let long_opts = [
         ko_longopt_t {
             name: Some("help".into()),
@@ -598,8 +627,8 @@ pub fn main_fa2bit(argv: &[String]) -> (i32, String) {
         },
     ];
     let argc = argv.len() as i32;
-    let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut args = arg_bytes(argv);
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut out_pac = 0;
     let mut both_strand = 0;
     let mut seed = 11u64;
@@ -609,28 +638,28 @@ pub fn main_fa2bit(argv: &[String]) -> (i32, String) {
             break;
         }
         if c == 's' as i32 {
-            seed = kom_atol(o.arg.as_deref().unwrap_or("0")) as u64;
+            seed = kom_atol(&arg_text(o.arg.as_deref())) as u64;
         } else if c == 'p' as i32 {
             out_pac = 1;
         } else if c == '2' as i32 {
             both_strand = 1;
         } else if c == 901 {
-            return usage_fa2bit(true, seed);
+            return usage_bytes(usage_fa2bit(true, seed));
         }
     }
     if argc - o.ind < 2 {
-        return usage_fa2bit(false, seed);
+        return usage_bytes(usage_fa2bit(false, seed));
     }
     let input = c_arg(&args[o.ind as usize]);
     let output = c_arg(&args[o.ind as usize + 1]);
     index_command_result(
         "main_fa2bit",
-        (|| {
+        (|| -> Result<(), IndexError> {
             let l2b = import_reference(input, seed)?;
             let result = if out_pac != 0 {
-                try_l2b_save_pac(output, &l2b, both_strand)
+                try_l2b_save_pac(c_bytes_path(output), &l2b, both_strand)
             } else {
-                try_l2b_save(output, &l2b)
+                try_l2b_save(c_bytes_path(output), &l2b)
             };
             result.map_err(|error| index_output_error(output, error))
         })(),
@@ -647,7 +676,7 @@ pub fn usage_genraw(to_stdout: bool) -> (i32, String) {
 }
 
 /// Original C global function `main_genraw` from `minibwa/index.c:85`.
-pub fn main_genraw(argv: &[String]) -> (i32, String) {
+pub fn main_genraw<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     let long_opts = [
         ko_longopt_t {
             name: Some("help".into()),
@@ -661,8 +690,8 @@ pub fn main_genraw(argv: &[String]) -> (i32, String) {
         },
     ];
     let argc = argv.len() as i32;
-    let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut args = arg_bytes(argv);
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut block_size = 10_000_000i64;
     loop {
         let c = ketopt(&mut o, argc, &mut args, 1, "b:", Some(&long_opts));
@@ -670,21 +699,21 @@ pub fn main_genraw(argv: &[String]) -> (i32, String) {
             break;
         }
         if c == 'b' as i32 {
-            block_size = kom_parse_num(o.arg.as_deref().unwrap_or("0")).0;
+            block_size = kom_parse_num(&arg_text(o.arg.as_deref())).0;
         } else if c == 901 {
-            return usage_genraw(true);
+            return usage_bytes(usage_genraw(true));
         }
     }
     if argc - o.ind < 2 {
-        return usage_genraw(false);
+        return usage_bytes(usage_genraw(false));
     }
     match mb_bwtgen(
-        std::path::Path::new(c_arg(&args[o.ind as usize])),
-        std::path::Path::new(c_arg(&args[o.ind as usize + 1])),
+        &c_bytes_path(&args[o.ind as usize]),
+        &c_bytes_path(&args[o.ind as usize + 1]),
         block_size,
     ) {
-        Ok(()) => (0, String::new()),
-        Err(error) => (1, format!("{error}\n")),
+        Ok(()) => (0, Vec::new()),
+        Err(error) => (1, format!("{error}\n").into_bytes()),
     }
 }
 
@@ -698,20 +727,22 @@ pub fn usage_raw2bwt(to_stdout: bool) -> (i32, String) {
 }
 
 /// Original C global function `main_raw2bwt` from `minibwa/index.c:107`.
-pub fn main_raw2bwt(argv: &[String]) -> (i32, String) {
-    if argv.iter().skip(1).any(|s| c_arg(s) == "--help") {
-        return usage_raw2bwt(true);
+pub fn main_raw2bwt<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
+    let argv = arg_bytes(argv);
+    if argv.iter().skip(1).any(|s| c_arg(s) == b"--help") {
+        return usage_bytes(usage_raw2bwt(true));
     }
     if argv.len() < 3 {
-        return usage_raw2bwt(false);
+        return usage_bytes(usage_raw2bwt(false));
     }
     let input = c_arg(&argv[1]);
     let output = c_arg(&argv[2]);
     index_command_result(
         "main_raw2bwt",
-        (|| {
-            let bwt = mb_bwt_load_raw(input).ok_or_else(|| index_input_error(input))?;
-            try_mb_bwt_save(output, &bwt).map_err(|error| index_output_error(output, error))
+        (|| -> Result<(), IndexError> {
+            let bwt = mb_bwt_load_raw(c_bytes_path(input)).ok_or_else(|| index_input_error(input))?;
+            try_mb_bwt_save(c_bytes_path(output), &bwt)
+                .map_err(|error| index_output_error(output, error))
         })(),
     )
 }
@@ -727,7 +758,7 @@ pub fn usage_genbwt(to_stdout: bool, sa_bit: i32, n_thread: i32) -> (i32, String
 }
 
 /// Original C global function `main_genbwt` from `minibwa/index.c:135`.
-pub fn main_genbwt(argv: &[String]) -> (i32, String) {
+pub fn main_genbwt<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     let long_opts = [
         ko_longopt_t {
             name: Some("help".into()),
@@ -741,8 +772,8 @@ pub fn main_genbwt(argv: &[String]) -> (i32, String) {
         },
     ];
     let argc = argv.len() as i32;
-    let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut args = arg_bytes(argv);
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut n_thread = 4;
     let mut both_strand = 1;
     let mut sa_bit = 4;
@@ -752,28 +783,29 @@ pub fn main_genbwt(argv: &[String]) -> (i32, String) {
             break;
         }
         if c == 't' as i32 {
-            n_thread = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            n_thread = kom_atoi(&arg_text(o.arg.as_deref()));
         } else if c == '1' as i32 {
             both_strand = 0;
         } else if c == 'u' as i32 {
-            sa_bit = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            sa_bit = kom_atoi(&arg_text(o.arg.as_deref()));
         } else if c == 901 {
-            return usage_genbwt(true, sa_bit, n_thread);
+            return usage_bytes(usage_genbwt(true, sa_bit, n_thread));
         }
     }
     if argc - o.ind < 2 {
-        return usage_genbwt(false, sa_bit, n_thread);
+        return usage_bytes(usage_genbwt(false, sa_bit, n_thread));
     }
     let input = c_arg(&args[o.ind as usize]);
     let output = c_arg(&args[o.ind as usize + 1]);
     index_command_result(
         "main_genbwt",
-        (|| {
-            let l2b = l2b_load(input).ok_or_else(|| index_input_error(input))?;
+        (|| -> Result<(), IndexError> {
+            let l2b = l2b_load(c_bytes_path(input)).ok_or_else(|| index_input_error(input))?;
             let bwt = run_with_index_pool(n_thread, || {
                 mb_bwt_libsais(&l2b, sa_bit, both_strand, 0, n_thread)
             })?;
-            try_mb_bwt_save(output, &bwt).map_err(|error| index_output_error(output, error))
+            try_mb_bwt_save(c_bytes_path(output), &bwt)
+                .map_err(|error| index_output_error(output, error))
         })(),
     )
 }
@@ -789,7 +821,7 @@ pub fn usage_gensa(to_stdout: bool, sa_bit: i32) -> (i32, String) {
 }
 
 /// Original C global function `main_gensa` from `minibwa/index.c:158`.
-pub fn main_gensa(argv: &[String]) -> (i32, String) {
+pub fn main_gensa<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     let long_opts = [
         ko_longopt_t {
             name: Some("help".into()),
@@ -803,8 +835,8 @@ pub fn main_gensa(argv: &[String]) -> (i32, String) {
         },
     ];
     let argc = argv.len() as i32;
-    let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut args = arg_bytes(argv);
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut sa_bit = 4;
     let mut is_raw = 0;
     loop {
@@ -813,30 +845,31 @@ pub fn main_gensa(argv: &[String]) -> (i32, String) {
             break;
         }
         if c == 'u' as i32 {
-            sa_bit = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            sa_bit = kom_atoi(&arg_text(o.arg.as_deref()));
         } else if c == 'r' as i32 {
             is_raw = 1;
         } else if c == 901 {
-            return usage_gensa(true, sa_bit);
+            return usage_bytes(usage_gensa(true, sa_bit));
         }
     }
     if argc - o.ind < 2 {
-        return usage_gensa(false, sa_bit);
+        return usage_bytes(usage_gensa(false, sa_bit));
     }
     let input = c_arg(&args[o.ind as usize]);
     let output = c_arg(&args[o.ind as usize + 1]);
     index_command_result(
         "main_gensa",
-        (|| {
+        (|| -> Result<(), IndexError> {
             let shift = sa_sample_shift(sa_bit)?;
             let mut bwt = if is_raw != 0 {
-                mb_bwt_load_raw(input)
+                mb_bwt_load_raw(c_bytes_path(input))
             } else {
-                mb_bwt_load(input)
+                mb_bwt_load(c_bytes_path(input))
             }
             .ok_or_else(|| index_input_error(input))?;
             mb_bwt_gen_sa(&mut bwt, shift);
-            try_mb_bwt_save(output, &bwt).map_err(|error| index_output_error(output, error))
+            try_mb_bwt_save(c_bytes_path(output), &bwt)
+                .map_err(|error| index_output_error(output, error))
         })(),
     )
 }
@@ -852,7 +885,7 @@ pub fn usage_index(to_stdout: bool, seed: u64, sa_bit: i32, n_thread: i32) -> (i
 }
 
 /// Original C global function `main_index` from `minibwa/index.c:193`.
-pub fn main_index(argv: &[String]) -> (i32, String) {
+pub fn main_index<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
     let long_opts = [
         ko_longopt_t {
             name: Some("help".into()),
@@ -866,8 +899,8 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
         },
     ];
     let argc = argv.len() as i32;
-    let mut args = argv.to_vec();
-    let mut o = KETOPT_INIT.clone();
+    let mut args = arg_bytes(argv);
+    let mut o = ketopt_t::<Vec<u8>>::init();
     let mut low_mem = 0;
     let mut n_thread = 4;
     let mut sa_bit = 4;
@@ -880,45 +913,46 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
             break;
         }
         if c == 't' as i32 {
-            n_thread = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            n_thread = kom_atoi(&arg_text(o.arg.as_deref()));
         } else if c == 'l' as i32 {
             low_mem = 1;
         } else if c == 'b' as i32 {
-            block_size = kom_parse_num(o.arg.as_deref().unwrap_or("0")).0;
+            block_size = kom_parse_num(&arg_text(o.arg.as_deref())).0;
         } else if c == 'u' as i32 {
-            sa_bit = kom_atoi(o.arg.as_deref().unwrap_or("0"));
+            sa_bit = kom_atoi(&arg_text(o.arg.as_deref()));
         } else if c == 's' as i32 {
-            seed = kom_atol(o.arg.as_deref().unwrap_or("0")) as u64;
+            seed = kom_atol(&arg_text(o.arg.as_deref())) as u64;
         } else if c == 901 {
-            return usage_index(true, seed, sa_bit, n_thread);
+            return usage_bytes(usage_index(true, seed, sa_bit, n_thread));
         } else if c == 902 {
             is_meth = 1;
         }
     }
     if argc - o.ind == 0 {
-        return usage_index(false, seed, sa_bit, n_thread);
+        return usage_bytes(usage_index(false, seed, sa_bit, n_thread));
     }
     let prefix = if o.ind + 1 < argc {
-        c_arg(&args[o.ind as usize + 1]).to_string()
+        c_arg(&args[o.ind as usize + 1])
     } else {
-        c_arg(&args[o.ind as usize]).to_string()
+        c_arg(&args[o.ind as usize])
     };
-    let fn_l2b = format!("{prefix}.l2b");
-    let fn_bwt = format!("{prefix}.mbw");
-    let fn_meth_bwt = format!("{prefix}.meth.mbw");
+    let fn_l2b = [prefix, b".l2b"].concat();
+    let fn_bwt = [prefix, b".mbw"].concat();
+    let fn_meth_bwt = [prefix, b".meth.mbw"].concat();
     let time_index = std::env::var_os("MINIBWA_RS_INDEX_TIMING").is_some();
     let mut stage_start = std::time::Instant::now();
     index_command_result(
         "main_index",
-        (|| {
+        (|| -> Result<(), IndexError> {
             let input = c_arg(&args[o.ind as usize]);
             let shift = sa_sample_shift(sa_bit)?;
             let mut l2b = import_reference(input, seed)?;
             if l2b.tot_len == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("reference '{input}' contains no bases"),
-                ));
+                return Err(index_message(&[
+                    b"reference '",
+                    input,
+                    b"' contains no bases",
+                ]));
             }
             if time_index {
                 eprintln!(
@@ -936,21 +970,22 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
                     l2b.cat_name = Vec::new();
                     l2b.cat_comm = Vec::new();
                 }
-                let mut bwt = mb_bwt_load_raw(&fn_bwt).ok_or_else(|| index_input_error(&fn_bwt))?;
+                let mut bwt = mb_bwt_load_raw(c_bytes_path(&fn_bwt))
+                    .ok_or_else(|| index_input_error(&fn_bwt))?;
                 mb_bwt_gen_sa(&mut bwt, shift);
-                try_mb_bwt_save(&fn_bwt, &bwt)
+                try_mb_bwt_save(c_bytes_path(&fn_bwt), &bwt)
                     .map_err(|error| index_output_error(&fn_bwt, error))?;
                 drop(bwt);
                 if is_meth != 0 {
                     build_low_memory_bwt(&fn_l2b, &fn_meth_bwt, &l2b, block_size, true)?;
-                    let mut bwt = mb_bwt_load_raw(&fn_meth_bwt)
+                    let mut bwt = mb_bwt_load_raw(c_bytes_path(&fn_meth_bwt))
                         .ok_or_else(|| index_input_error(&fn_meth_bwt))?;
                     mb_bwt_gen_sa(&mut bwt, shift);
-                    try_mb_bwt_save(&fn_meth_bwt, &bwt)
+                    try_mb_bwt_save(c_bytes_path(&fn_meth_bwt), &bwt)
                         .map_err(|error| index_output_error(&fn_meth_bwt, error))?;
                 }
             } else {
-                try_l2b_save(&fn_l2b, &l2b).map_err(|error| index_output_error(&fn_l2b, error))?;
+                try_l2b_save(c_bytes_path(&fn_l2b), &l2b).map_err(|error| index_output_error(&fn_l2b, error))?;
                 if time_index {
                     eprintln!(
                         "[index::main_index] l2b_save {:.3}s",
@@ -972,7 +1007,7 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
                     );
                     stage_start = std::time::Instant::now();
                 }
-                try_mb_bwt_save(&fn_bwt, &bwt)
+                try_mb_bwt_save(c_bytes_path(&fn_bwt), &bwt)
                     .map_err(|error| index_output_error(&fn_bwt, error))?;
                 if time_index {
                     eprintln!(
@@ -985,7 +1020,7 @@ pub fn main_index(argv: &[String]) -> (i32, String) {
                     let bwt = run_with_index_pool(n_thread, || {
                         mb_bwt_libsais(&l2b, sa_bit, 1, 1, n_thread)
                     })?;
-                    try_mb_bwt_save(&fn_meth_bwt, &bwt)
+                    try_mb_bwt_save(c_bytes_path(&fn_meth_bwt), &bwt)
                         .map_err(|error| index_output_error(&fn_meth_bwt, error))?;
                 }
             }
@@ -1016,8 +1051,8 @@ mod tests {
         fs::create_dir(&blocked_output).unwrap();
         let reference = try_l2b_import(&fasta, 11).unwrap();
         assert!(build_low_memory_bwt(
-            l2b.to_str().unwrap(),
-            blocked_output.to_str().unwrap(),
+            l2b.to_str().unwrap().as_bytes(),
+            blocked_output.to_str().unwrap().as_bytes(),
             &reference,
             10_000_000,
             false,
@@ -1169,6 +1204,83 @@ mod tests {
         let args = vec!["raw2bwt".to_string(), "--help\0hidden".to_string()];
         let (ret, out) = main_raw2bwt(&args);
         assert_eq!(ret, 0);
-        assert!(out.starts_with("Usage: minibwa raw2bwt <raw.bwt> <recode.bwt>\n"));
+        assert!(out.starts_with(b"Usage: minibwa raw2bwt <raw.bwt> <recode.bwt>\n"));
+    }
+
+    #[test]
+    fn index_commands_report_non_utf8_paths_unchanged() {
+        let missing = b"/nonexistent-minibwa-rs-dir/in\xff";
+        let (ret, out) = main_index(&[&b"index"[..], missing]);
+        assert_eq!(ret, 1);
+        assert!(out.starts_with(
+            b"[E::main_index] could not read input '/nonexistent-minibwa-rs-dir/in\xff': "
+        ));
+        let (ret, out) = main_fa2bit(&[&b"fa2bit"[..], missing, b"out.l2b"]);
+        assert_eq!(ret, 1);
+        assert!(out.starts_with(b"[E::main_fa2bit] could not read input '/nonexistent-minibwa-rs-dir/in\xff': "));
+        type Command = fn(&[&'static [u8]]) -> (i32, Vec<u8>);
+        let commands: [(&'static [u8], &str, Command); 3] = [
+            (b"genbwt", "main_genbwt", main_genbwt),
+            (b"gensa", "main_gensa", main_gensa),
+            (b"raw2bwt", "main_raw2bwt", main_raw2bwt),
+        ];
+        for (command, name, run) in commands {
+            let (ret, out) = run(&[command, missing, b"out"]);
+            assert_eq!(ret, 1);
+            let mut expected = format!("[E::{name}] could not read input '").into_bytes();
+            expected.extend_from_slice(missing);
+            expected.extend_from_slice(b"'\n");
+            assert_eq!(out, expected);
+        }
+        let (ret, _) = main_genraw(&[&b"genraw"[..], missing, b"out"]);
+        assert_eq!(ret, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_commands_accept_non_utf8_file_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "minibwa_rs_index_raw_paths_{}_{}",
+            std::process::id(),
+            crate::kommon::kom_realtime().to_bits()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fa = dir.join(OsStr::from_bytes(b"in\xe9.fa"));
+        match fs::write(&fa, b">ctg\nACGTACGTTTGACCAGTACGATCGA\n") {
+            Ok(()) => {}
+            // macOS APFS refuses file names that are not valid UTF-8.
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+                eprintln!("skipping: the file system rejects non-UTF-8 file names ({error})");
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(error) => panic!("write FASTA: {error}"),
+        }
+        let dir_bytes = dir.as_os_str().as_bytes();
+        let path = |name: &[u8]| [dir_bytes, b"/", name].concat();
+        let fa_arg = path(b"in\xe9.fa");
+        let prefix = path(b"idx\xfe");
+        assert_eq!(main_index(&[&b"index"[..], b"-u", b"2", &fa_arg, &prefix]), (0, Vec::new()));
+        let l2b = [&prefix[..], b".l2b"].concat();
+        let mbw = [&prefix[..], b".mbw"].concat();
+        assert!(l2b_load(OsStr::from_bytes(&l2b)).is_some());
+        assert!(mb_bwt_load(OsStr::from_bytes(&mbw)).is_some());
+
+        let pac = path(b"ref\xfd.pac");
+        let raw = path(b"ref\xfd.raw");
+        let recoded = path(b"ref\xfd.bwt");
+        let sampled = path(b"ref\xfd.sa.bwt");
+        let genbwt = path(b"gen\xfc.mbw");
+        assert_eq!(main_fa2bit(&[&b"fa2bit"[..], b"-p", &fa_arg, &pac]).0, 0);
+        assert_eq!(main_genraw(&[&b"genraw"[..], &pac, &raw]).0, 0);
+        assert_eq!(main_raw2bwt(&[&b"raw2bwt"[..], &raw, &recoded]).0, 0);
+        assert_eq!(main_gensa(&[&b"gensa"[..], b"-r", &raw, &sampled]).0, 0);
+        assert_eq!(main_genbwt(&[&b"genbwt"[..], &l2b, &genbwt]).0, 0);
+        for output in [&recoded, &sampled, &genbwt] {
+            assert!(mb_bwt_load(OsStr::from_bytes(output)).is_some());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

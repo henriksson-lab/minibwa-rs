@@ -3922,3 +3922,159 @@ fn cli_map_accepts_non_utf8_file_names() {
     assert!(sam.windows(needle.len()).any(|w| w == needle));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_index_and_debug_commands_take_non_utf8_arguments() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let missing = OsStr::from_bytes(b"/nonexistent-minibwa-rs-dir/in\xff");
+    let raw_name = &b"'/nonexistent-minibwa-rs-dir/in\xff'"[..];
+    let cases: [(&[&str], &[u8]); 8] = [
+        (&["index"], b"[E::main_index] could not read input "),
+        (&["fa2bit"], b"[E::main_fa2bit] could not read input "),
+        (&["genbwt"], b"[E::main_genbwt] could not read input "),
+        (&["gensa"], b"[E::main_gensa] could not read input "),
+        (&["gensa", "-r"], b"[E::main_gensa] could not read input "),
+        (&["raw2bwt"], b"[E::main_raw2bwt] could not read input "),
+        (&["getref"], b"[ERROR] failed to load the long-2bit reference "),
+        (&["bench"], b"[ERROR] failed to load BWT "),
+    ];
+    for (command, prefix) in cases {
+        let result = Command::new(rust_bin)
+            .args(command)
+            .arg(missing)
+            .arg("out")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{command:?}");
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(raw_name);
+        assert!(
+            result.stderr.starts_with(&expected),
+            "{command:?}: {:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let result = Command::new(rust_bin)
+        .arg("genraw")
+        .arg(missing)
+        .arg("out")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("not valid UTF-8"));
+
+    let result = Command::new(rust_bin)
+        .args([OsStr::new("bench"), OsStr::new("-b")])
+        .arg(OsStr::from_bytes(b"x\xfe"))
+        .arg("in.mbw")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"[ERROR] unknown benchmark type 'x\xfe'\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_index_commands_accept_non_utf8_file_names() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let dir = std::env::temp_dir().join(format!("minibwa-rs-cli-raw-index-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join(OsStr::from_bytes(b"ref\xe9.fa"));
+    let mut x = 777u32;
+    let mut contents = b">ctg\n".to_vec();
+    contents.extend((0..2000).map(|_| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        b"ACGT"[(x >> 16) as usize & 3]
+    }));
+    contents.push(b'\n');
+    match std::fs::write(&fasta, &contents) {
+        Ok(()) => {}
+        // macOS APFS refuses file names that are not valid UTF-8.
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("skipping: the file system rejects non-UTF-8 file names ({error})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        Err(error) => panic!("write FASTA: {error}"),
+    }
+    let path = |name: &[u8]| dir.join(OsStr::from_bytes(name));
+    let run = |args: &[&OsStr]| {
+        let result = Command::new(rust_bin).args(args).output().unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    let prefix = path(b"idx\xfe");
+    run(&[OsStr::new("index"), fasta.as_os_str(), prefix.as_os_str()]);
+    let l2b = path(b"idx\xfe.l2b");
+    let mbw = path(b"idx\xfe.mbw");
+    assert!(mbw.exists());
+    let fasta_out = run(&[OsStr::new("getref"), l2b.as_os_str()]);
+    assert_eq!(fasta_out, contents);
+    run(&[OsStr::new("bench"), OsStr::new("-n"), OsStr::new("10"), mbw.as_os_str()]);
+
+    let pac = path(b"ref\xfd.pac");
+    let raw = path(b"ref\xfd.raw");
+    let recoded = path(b"ref\xfd.bwt");
+    let sampled = path(b"ref\xfd.sa.bwt");
+    let genbwt = path(b"gen\xfc.mbw");
+    run(&[OsStr::new("fa2bit"), OsStr::new("-p"), fasta.as_os_str(), pac.as_os_str()]);
+    run(&[OsStr::new("genraw"), pac.as_os_str(), raw.as_os_str()]);
+    run(&[OsStr::new("raw2bwt"), raw.as_os_str(), recoded.as_os_str()]);
+    run(&[OsStr::new("gensa"), OsStr::new("-r"), raw.as_os_str(), sampled.as_os_str()]);
+    run(&[OsStr::new("genbwt"), l2b.as_os_str(), genbwt.as_os_str()]);
+    for output in [&recoded, &sampled, &genbwt] {
+        assert!(output.exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_index_keeps_final_lone_cr_reference_line_like_original() {
+    let rust_bin = env!("CARGO_BIN_EXE_minibwa-rs");
+    let original_bin = concat!(env!("CARGO_MANIFEST_DIR"), "/minibwa/minibwa");
+    let dir = std::env::temp_dir().join(format!("minibwa-rs-cli-lone-cr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fasta = dir.join("ref.fa");
+    let mut x = 4242u32;
+    let mut contents = b">c1 x\n".to_vec();
+    contents.extend((0..300).map(|_| {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        b"ACGT"[(x >> 16) as usize & 3]
+    }));
+    // kseq keeps a lone CR that is the last byte of the file as a base.
+    contents.extend_from_slice(b"\n\r");
+    std::fs::write(&fasta, &contents).unwrap();
+    for (bin, prefix) in [(rust_bin, "rust"), (original_bin, "original")] {
+        let result = Command::new(bin)
+            .arg("index")
+            .arg(&fasta)
+            .arg(dir.join(prefix))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(0), "{prefix}");
+    }
+    let rust_mbw = std::fs::read(dir.join("rust.mbw")).unwrap();
+    let original_mbw = std::fs::read(dir.join("original.mbw")).unwrap();
+    assert_eq!(rust_mbw, original_mbw);
+    // The .l2b files differ only because upstream drops an ambiguous or
+    // soft-masked run at the end of a contig (UPSTREAM_BUGS.md A2): the
+    // contig length still counts the CR.
+    let rust_l2b = minibwa_rs::l2bit::l2b_load(dir.join("rust.l2b")).unwrap();
+    let original_l2b = minibwa_rs::l2bit::l2b_load(dir.join("original.l2b")).unwrap();
+    assert_eq!(rust_l2b.tot_len, 301);
+    assert_eq!(rust_l2b.tot_len, original_l2b.tot_len);
+    assert_eq!(rust_l2b.pac[..], original_l2b.pac[..]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
