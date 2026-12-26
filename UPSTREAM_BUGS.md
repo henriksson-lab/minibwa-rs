@@ -143,13 +143,17 @@ If `std == 0`, from `-I avg,0` or from `mb_pestat` when p25 == p75 (amplicons,
 simulated reads with a fixed fragment length), `mb_pair_score` computes
 `(dist-avg)/std` = `0/0` = NaN, and the score becomes 0.
 
+The same insert window (`-I avg,std,max,min`) with std 0 and with std 1:
 ```sh
-$MB map -I 500,0 $IDX test/chrM-read_1.fa.gz test/chrM-read_2.fa.gz | awk '!/^@/' | ...   # count flag 0x2
+$MB map -I 400,0,1200,1 $IDX test/chrM-read_1.fa.gz test/chrM-read_2.fa.gz   # count records with flag 0x2
+$MB map -I 400,1,1200,1 $IDX test/chrM-read_1.fa.gz test/chrM-read_2.fa.gz
 ```
 ```
-default     : 2013 records, 1969 proper
--I 500,0    : 2013 records,    0 proper
+-I 400,0,1200,1 :  0 proper
+-I 400,1,1200,1 : 42 proper
 ```
+(`-I 500,0` on its own is not a good repro: it also narrows the window to
+[500,500], so almost no pair qualifies anyway.)
 **Fix:** put a floor under `std` (e.g. `std = max(std, 1.0)`) in both
 `mb_pestat` and `-I` parsing.
 **Rust:** currently copies this bug.
@@ -381,7 +385,7 @@ early when `n == 0` fixes it.
 - **`libsais` return value ignored** (`index.c:81-91`): with an OpenMP build and
   a negative thread count, `a[]` is left uninitialized and `sa_to_bwt` reads
   garbage.
-- **`ksw_apply_zdrop`** compares unsigned (`ksw2.h:191`), and
-  **`ksw_extd2_sse` EXTZ_ONLY** compares `int < uint32_t`
-  (`ksw2_extd2_sse.c:366`). A negative bound never triggers the cutoff. This
-  looks unintended.
+- **`ksw_extd2_sse` EXTZ_ONLY early stop** (`ksw2_extd2_sse.c:366`): the
+  bound is computed in `int` (`ez->max` is a `uint32_t max:31` bitfield, which
+  promotes to `int`), so large scores or penalties can overflow signed
+  arithmetic, which is undefined behaviour.

@@ -2517,7 +2517,8 @@ mod tests {
             assert_eq!(parse("300,30,600.5,100"), Ok((300, 30, 600, 180)));
             // "300x": std is not read and defaults to 10% of the average.
             assert_eq!(parse("300x,50"), Ok((300, 30, 420, 180)));
-            assert_eq!(parse("300,"), Ok((300, 0, 300, 300)));
+            // std parses as 0 like C (window [300,300]); the floor then lifts it to 1.
+            assert_eq!(parse("300,"), Ok((300, 1, 300, 300)));
             assert_eq!(parse("300,30,600,100,5"), Ok((300, 30, 600, 100)));
         }
     }
