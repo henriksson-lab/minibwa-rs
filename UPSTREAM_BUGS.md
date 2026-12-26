@@ -359,6 +359,11 @@ bwtgen.c:371:46: runtime error: division by zero
 $ASAN map -K 1e30G ...         ->  kommon.c:30: 1e+39 is outside the range of representable values of type 'long long'
 $ASAN map -I 2147483647,2147483647 ...  ->  map-main.c:429: signed integer overflow: 2147483647 * 4
 ```
+A large `-U` overflows later, in pair scoring (`opt->pen_unpair * opt->a` in `int`, `pe.c:399, 410, 513, 521, 576`):
+```
+$ASAN map -U 2000000000 chrM-human R1 R2  ->  pe.c:399:87: signed integer overflow: 2000000000 * 2
+```
+(Rust computes this in i64, so its output differs from C's wrapped values.)
 **Rust:** saturates.
 
 ### B12. Misaligned `int32_t` load in `ksw_i8x4_to_i32x4` (Reproduced, UBSan)
