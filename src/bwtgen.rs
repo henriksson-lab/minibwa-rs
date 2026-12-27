@@ -123,6 +123,31 @@ pub struct BWTInc {
     pub packedShift: Vec<u32>,
     pub packedTextOffset: usize,
     pub textBufferOffset: usize,
+    /// Scratch reused across `BWTIncConstruct` iterations instead of being
+    /// reallocated each time (C carves these out of one `workingMemory`).
+    /// Empty outside `BWTIncConstructFromPacked`.
+    pub scratch: BWTIncScratch,
+}
+
+/// Buffers reused by `BWTIncConstruct`; see [`BWTInc::scratch`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BWTIncScratch {
+    pub sortedRank: Vec<bgint_t>,
+    pub seq: Vec<bgint_t>,
+    pub relativeRank: Vec<bgint_t>,
+    pub insertBwt: Vec<u32>,
+    /// The BWT buffer of the previous iteration, reused as the next merge
+    /// target.
+    pub spareBwt: Vec<u32>,
+}
+
+/// Takes `buf` out of the scratch and returns it zero-filled with `len`
+/// elements, keeping its allocation.
+fn take_zeroed<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> Vec<T> {
+    let mut v = std::mem::take(buf);
+    v.clear();
+    v.resize(len, T::default());
+    v
 }
 
 /// Original C static function `TextLengthFromBytePacked` from `minibwa/bwtgen.c:97`.
@@ -414,6 +439,7 @@ pub fn BWTIncCreate(
         packedShift,
         packedTextOffset: 0,
         textBufferOffset: 0,
+        scratch: BWTIncScratch::default(),
     }
 }
 
@@ -1966,9 +1992,9 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
         bwtInc.firstCharInLastIteration = ALPHABET_SIZE as u32;
     } else {
         let num_items = numChar as usize + 1;
-        let mut sortedRank = vec![0u64; num_items];
-        let mut seq = vec![0u64; num_items];
-        let mut relativeRank = vec![0u64; num_items];
+        let mut sortedRank = take_zeroed(&mut bwtInc.scratch.sortedRank, num_items);
+        let mut seq = take_zeroed(&mut bwtInc.scratch.seq, num_items);
+        let mut relativeRank = take_zeroed(&mut bwtInc.scratch.relativeRank, num_items);
 
         firstCharInThisIteration = bwtInc.packedText[0] >> (BITS_IN_WORD - BIT_PER_CHAR);
 
@@ -2039,26 +2065,29 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
         let qs_v = as_qsint_slice_mut(&mut relativeRank[..numChar as usize + 1]);
         let qs_i = as_qsint_slice_mut(&mut seq[..numChar as usize + 1]);
         QSufSortSuffixSort(qs_v, qs_i, numChar as i64, numChar as i64, 1, 1);
-        drop(seq);
+        bwtInc.scratch.seq = seq;
 
         let newInverseSa0RelativeRank = relativeRank[0];
         newInverseSa0 = sortedRank[newInverseSa0RelativeRank as usize] + newInverseSa0RelativeRank;
         sortedRank[newInverseSa0RelativeRank as usize] = 0;
 
-        let mut insertBwt = vec![0u32; numChar as usize + 1];
+        let mut insertBwt = take_zeroed(&mut bwtInc.scratch.insertBwt, numChar as usize + 1);
         BWTIncBuildBwt(
             &mut insertBwt,
             &relativeRank,
             numChar,
             &bwtInc.cumulativeCountInCurrentBuild,
         );
-        drop(relativeRank);
+        bwtInc.scratch.relativeRank = relativeRank;
 
-        // The occurrence counts of the old BWT were last used for the absolute
-        // ranks above and are rebuilt for the merged BWT below. Free them
-        // before allocating the merged BWT to lower peak memory.
-        bwtInc.bwt.occValue = Vec::new();
-        mergedBwt = vec![0u32; mergedBwtSizeInWord as usize + 2];
+        // Reuse the previous iteration's BWT buffer as the merge target. Its
+        // stale contents need no clearing: the merge assigns (or zeroes before
+        // OR-ing) every word up to the end of the merged text and never writes
+        // past it, `BWTClearTrailingBwtCode` below zeroes the rest of the
+        // resident words, and the two padding words are zeroed here.
+        mergedBwt = std::mem::take(&mut bwtInc.scratch.spareBwt);
+        mergedBwt.truncate(mergedBwtSizeInWord as usize);
+        mergedBwt.resize(mergedBwtSizeInWord as usize + 2, 0);
         let oldBwt = std::mem::take(&mut bwtInc.bwt.bwtCode);
         // The old BWT is stored rounded up to the occurrence interval plus at
         // least one guard word, which covers the merge's look-ahead reads, so
@@ -2074,6 +2103,10 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
                 numChar,
             )
         };
+        mergedBwt[mergedBwtSizeInWord as usize..].fill(0);
+        bwtInc.scratch.sortedRank = sortedRank;
+        bwtInc.scratch.insertBwt = insertBwt;
+        bwtInc.scratch.spareBwt = oldBwt;
     }
 
     bwtInc.bwt.textLength += numChar;
@@ -2246,6 +2279,7 @@ pub fn BWTIncConstructFromPacked(
         }
     }
 
+    bwtInc.scratch = BWTIncScratch::default();
     Ok(bwtInc)
 }
 
