@@ -51,11 +51,11 @@ python3 tools/benchmark_zenodo_20097931.py \
 
 | Step | C wall | Rust wall | Rust/C wall | C user | Rust user | C system | Rust system | C RSS | Rust RSS | Rust/C RSS | Parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Index (`index -l`) | 2337.6 s | 5768.5 s\* | 2.47x\* | 2329.0 s | 2588.9 s | 5.0 s | 30.4 s | 12,048,496 KB | 11,610,496 KB | 0.96x | `.mbw` identical, `.l2b` differs (intended) |
-| WGS paired-end 1M | 7.16 s | 21.81 s | 3.05x | 95.5 s | 324.2 s | 1.7 s | 1.8 s | 8,937,712 KB | 8,389,840 KB | 0.94x | 22 of 2.01M lines differ |
-| Hi-C paired-end 1M | 9.95 s | 32.22 s | 3.24x | 137.1 s | 485.6 s | 2.2 s | 2.2 s | 9,267,344 KB | 8,598,928 KB | 0.93x | 12 of 2.38M lines differ |
-| HiFi 10k | 6.24 s | 24.25 s | 3.89x | 74.7 s | 327.7 s | 1.4 s | 2.5 s | 9,672,000 KB | 9,798,304 KB | 1.01x | 16 of 11k lines differ |
-| ONT 10k | 7.78 s | 28.67 s | 3.69x | 101.5 s | 405.5 s | 1.7 s | 2.7 s | 10,018,688 KB | 9,866,864 KB | 0.98x | 18 of 14k lines differ |
+| Index (`index -l`) | 2323.0 s | 2410.9 s | 1.04x | 2309.6 s | 2369.8 s | 6.2 s | 22.6 s | 12,048,480 KB | 16,621,328 KB | 1.38x | `.mbw` identical, `.l2b` differs (intended) |
+| WGS paired-end 1M | 11.87 s | 10.27 s | 0.87x | 106.5 s | 121.4 s | 1.7 s | 1.3 s | 8,897,312 KB | 8,341,120 KB | 0.94x | 22 of 2.01M lines differ |
+| Hi-C paired-end 1M | 10.32 s | 11.96 s | 1.16x | 138.4 s | 159.2 s | 2.2 s | 1.4 s | 9,259,728 KB | 8,540,464 KB | 0.92x | 12 of 2.38M lines differ |
+| HiFi 10k | 6.37 s | 7.67 s | 1.20x | 72.9 s | 86.7 s | 1.5 s | 1.3 s | 9,622,912 KB | 9,621,952 KB | 1.00x | 16 of 11k lines differ |
+| ONT 10k | 7.84 s | 9.16 s | 1.17x | 99.3 s | 115.0 s | 1.7 s | 1.5 s | 10,085,840 KB | 9,671,712 KB | 0.96x | 18 of 14k lines differ |
 
 Output is no longer expected to be byte-identical, because this translation
 fixes upstream bugs instead of replicating them (see `UPSTREAM_BUGS.md` and
@@ -63,16 +63,12 @@ fixes upstream bugs instead of replicating them (see `UPSTREAM_BUGS.md` and
 `N` in the `.l2b`, so that file differs from C's, and alignments over it can
 differ. The benchmark tool therefore exits with status 2.
 
-\* The machine idle-slept for about 3,120 s during the Rust index build
-(`pmset -g log`), so that wall time is inflated; compare CPU time instead (Rust
-uses about 11% more). The benchmark tool now wraps commands in `caffeinate` on
-macOS.
-
-On this arm64 machine the Rust mapper uses 3-4x the CPU time of C. Profiling
-traced this to `src/s2n_lite.rs`: its SSE emulation has native code only for
-x86, so on arm64 the ksw2 alignment kernels run as scalar per-lane loops, and
-`_mm_prefetch` is a no-op, so BWT seeding loses its prefetches. The earlier
-Linux results below did not show this gap.
+Rust uses 1.14-1.19x the CPU time of C for mapping. Before commit `d240117`
+the gap on arm64 was 3-4x, because `src/s2n_lite.rs` had native SIMD only for
+x86: the ksw2 kernels ran as scalar per-lane loops and `_mm_prefetch` was a
+no-op. The single-threaded low-memory index build has a higher peak RSS in
+Rust. Commands are wrapped in `caffeinate` on macOS, because idle sleep counts
+as wall time but not CPU time.
 
 ### 2026-08-03: Linux, C commit ebc59ea (historical)
 
