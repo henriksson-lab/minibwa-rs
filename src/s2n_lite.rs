@@ -37,6 +37,12 @@ pub fn _mm_storeu_si128(ptr: &mut __m128i, a: __m128i) {
 /// Original C static function `_mm_setzero_si128` from `minibwa/s2n-lite.h:12`.
 #[inline(always)]
 pub fn _mm_setzero_si128() -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        return std::mem::transmute::<uint8x16_t, __m128i>(vdupq_n_u8(0));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_setzero_si128());
@@ -51,6 +57,14 @@ pub fn _mm_setzero_si128() -> __m128i {
 /// Original C static function `_mm_or_si128` from `minibwa/s2n-lite.h:13`.
 #[inline(always)]
 pub fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vorrq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_or_si128(
@@ -75,6 +89,14 @@ pub fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_and_si128` from `minibwa/s2n-lite.h:14`.
 #[inline(always)]
 pub fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vandq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_and_si128(
@@ -99,6 +121,14 @@ pub fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_andnot_si128` from `minibwa/s2n-lite.h:15`.
 #[inline(always)]
 pub fn _mm_andnot_si128(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vbicq_u8(B, A));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_andnot_si128(
@@ -123,6 +153,15 @@ pub fn _mm_andnot_si128(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_blendv_epi8` from `minibwa/s2n-lite.h:20`.
 #[inline(always)]
 pub fn _mm_blendv_epi8(a: __m128i, b: __m128i, mask: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        let M: uint8x16_t = std::mem::transmute(mask);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vbslq_u8(vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(M))), B, A));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse4.1"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_blendv_epi8(
@@ -169,9 +208,37 @@ pub fn _mm_blendv_epi8(a: __m128i, b: __m128i, mask: __m128i) -> __m128i {
     r
 }
 
+/// Index table for a whole-register byte shift via `vqtbl1q_u8`: lane `i`
+/// takes source lane `i + offset`, or zero (index 0xff) when that is outside
+/// 0..16. A negative offset shifts left (`_mm_slli_si128`), a positive one
+/// right (`_mm_srli_si128`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+const fn byte_shift_table(offset: i32) -> [u8; 16] {
+    let mut idx = [0xffu8; 16];
+    let mut i = 0;
+    while i < 16 {
+        let src = i as i32 + offset;
+        if src >= 0 && src < 16 {
+            idx[i] = src as u8;
+        }
+        i += 1;
+    }
+    idx
+}
+
 /// Original C macro `_mm_slli_si128` from `minibwa/s2n-lite.h:17`.
 #[inline(always)]
 pub fn _mm_slli_si128<const IMM8: i32>(a: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        // Table lookup: out-of-range indices (0xff) produce zero bytes.
+        let idx = byte_shift_table(-IMM8.clamp(0, 16));
+        return std::mem::transmute::<uint8x16_t, __m128i>(vqtbl1q_u8(A, vld1q_u8(idx.as_ptr())));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_slli_si128::<IMM8>(std::mem::transmute(
@@ -195,6 +262,14 @@ pub fn _mm_slli_si128<const IMM8: i32>(a: __m128i) -> __m128i {
 /// Original C macro `_mm_srli_si128` from `minibwa/s2n-lite.h:18`.
 #[inline(always)]
 pub fn _mm_srli_si128<const IMM8: i32>(a: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let idx = byte_shift_table(IMM8.clamp(0, 16));
+        return std::mem::transmute::<uint8x16_t, __m128i>(vqtbl1q_u8(A, vld1q_u8(idx.as_ptr())));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_srli_si128::<IMM8>(std::mem::transmute(
@@ -218,6 +293,12 @@ pub fn _mm_srli_si128<const IMM8: i32>(a: __m128i) -> __m128i {
 /// Original C static function `_mm_set1_epi8` from `minibwa/s2n-lite.h:22`.
 #[inline(always)]
 pub fn _mm_set1_epi8(a: i32) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        return std::mem::transmute::<uint8x16_t, __m128i>(vdupq_n_u8(a as u8));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_set1_epi8(a as i8));
@@ -232,6 +313,14 @@ pub fn _mm_set1_epi8(a: i32) -> __m128i {
 /// Original C static function `_mm_add_epi8` from `minibwa/s2n-lite.h:23`.
 #[inline(always)]
 pub fn _mm_add_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vaddq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_add_epi8(
@@ -256,6 +345,14 @@ pub fn _mm_add_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_adds_epu8` from `minibwa/s2n-lite.h:24`.
 #[inline(always)]
 pub fn _mm_adds_epu8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vqaddq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_adds_epu8(
@@ -280,6 +377,14 @@ pub fn _mm_adds_epu8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_sub_epi8` from `minibwa/s2n-lite.h:25`.
 #[inline(always)]
 pub fn _mm_sub_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vsubq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_sub_epi8(
@@ -304,6 +409,14 @@ pub fn _mm_sub_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_subs_epu8` from `minibwa/s2n-lite.h:26`.
 #[inline(always)]
 pub fn _mm_subs_epu8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vqsubq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_subs_epu8(
@@ -328,6 +441,14 @@ pub fn _mm_subs_epu8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_cmpeq_epi8` from `minibwa/s2n-lite.h:27`.
 #[inline(always)]
 pub fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vceqq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_cmpeq_epi8(
@@ -352,6 +473,14 @@ pub fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_cmpgt_epi8` from `minibwa/s2n-lite.h:28`.
 #[inline(always)]
 pub fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vcgtq_s8(vreinterpretq_s8_u8(A), vreinterpretq_s8_u8(B)));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_cmpgt_epi8(
@@ -376,6 +505,14 @@ pub fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original SSE intrinsic `_mm_cmplt_epi8` used in `minibwa/ksw2_extd2_sse.c`.
 #[inline(always)]
 pub fn _mm_cmplt_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vcltq_s8(vreinterpretq_s8_u8(A), vreinterpretq_s8_u8(B)));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_cmpgt_epi8(
@@ -400,6 +537,14 @@ pub fn _mm_cmplt_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_max_epi8` from `minibwa/s2n-lite.h:29`.
 #[inline(always)]
 pub fn _mm_max_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s8(vmaxq_s8(vreinterpretq_s8_u8(A), vreinterpretq_s8_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse4.1"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_max_epi8(
@@ -444,6 +589,14 @@ pub fn _mm_max_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_min_epi8` from `minibwa/s2n-lite.h:30`.
 #[inline(always)]
 pub fn _mm_min_epi8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s8(vminq_s8(vreinterpretq_s8_u8(A), vreinterpretq_s8_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse4.1"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_min_epi8(
@@ -488,6 +641,14 @@ pub fn _mm_min_epi8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_max_epu8` from `minibwa/s2n-lite.h:31`.
 #[inline(always)]
 pub fn _mm_max_epu8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vmaxq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_max_epu8(
@@ -512,6 +673,14 @@ pub fn _mm_max_epu8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_min_epu8` from `minibwa/s2n-lite.h:32`.
 #[inline(always)]
 pub fn _mm_min_epu8(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vminq_u8(A, B));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_min_epu8(
@@ -536,6 +705,12 @@ pub fn _mm_min_epu8(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_set1_epi16` from `minibwa/s2n-lite.h:34`.
 #[inline(always)]
 pub fn _mm_set1_epi16(a: i32) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s16(vdupq_n_s16(a as i16)));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_set1_epi16(a as i16));
@@ -554,6 +729,14 @@ pub fn _mm_set1_epi16(a: i32) -> __m128i {
 /// Original C static function `_mm_cmpgt_epi16` from `minibwa/s2n-lite.h:35`.
 #[inline(always)]
 pub fn _mm_cmpgt_epi16(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_u16(vcgtq_s16(vreinterpretq_s16_u8(A), vreinterpretq_s16_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_cmpgt_epi16(
@@ -582,6 +765,14 @@ pub fn _mm_cmpgt_epi16(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_max_epi16` from `minibwa/s2n-lite.h:36`.
 #[inline(always)]
 pub fn _mm_max_epi16(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s16(vmaxq_s16(vreinterpretq_s16_u8(A), vreinterpretq_s16_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_max_epi16(
@@ -609,6 +800,14 @@ pub fn _mm_max_epi16(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_adds_epi16` from `minibwa/s2n-lite.h:37`.
 #[inline(always)]
 pub fn _mm_adds_epi16(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s16(vqaddq_s16(vreinterpretq_s16_u8(A), vreinterpretq_s16_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_adds_epi16(
@@ -636,6 +835,14 @@ pub fn _mm_adds_epi16(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_subs_epi16` from `minibwa/s2n-lite.h:38`.
 #[inline(always)]
 pub fn _mm_subs_epi16(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s16(vqsubq_s16(vreinterpretq_s16_u8(A), vreinterpretq_s16_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_subs_epi16(
@@ -663,6 +870,14 @@ pub fn _mm_subs_epi16(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_subs_epu16` from `minibwa/s2n-lite.h:39`.
 #[inline(always)]
 pub fn _mm_subs_epu16(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_u16(vqsubq_u16(vreinterpretq_u16_u8(A), vreinterpretq_u16_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_subs_epu16(
@@ -705,6 +920,14 @@ pub fn _mm_extract_epi16<const IMM8: i32>(a: __m128i) -> i32 {
 /// Original SSE intrinsic `_mm_movemask_epi8` used in `minibwa/ksw2_ll_sse.c`.
 #[inline(always)]
 pub fn _mm_movemask_epi8(a: __m128i) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        const W: [u8; 16] = [1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128];
+        let bits = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(A))), vld1q_u8(W.as_ptr()));
+        return (vaddv_u8(vget_low_u8(bits)) as i32) | ((vaddv_u8(vget_high_u8(bits)) as i32) << 8);
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::arch::x86::_mm_movemask_epi8(std::mem::transmute(a));
@@ -746,6 +969,12 @@ pub fn _mm_insert_epi16<const IMM8: i32>(a: __m128i, b: i32) -> __m128i {
 /// Original C static function `_mm_set1_epi32` from `minibwa/s2n-lite.h:44`.
 #[inline(always)]
 pub fn _mm_set1_epi32(a: i32) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s32(vdupq_n_s32(a)));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_set1_epi32(a));
@@ -799,6 +1028,14 @@ pub fn _mm_setr_epi32(a: i32, b: i32, c: i32, d: i32) -> __m128i {
 /// Original C static function `_mm_cmpgt_epi32` from `minibwa/s2n-lite.h:50`.
 #[inline(always)]
 pub fn _mm_cmpgt_epi32(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_u32(vcgtq_s32(vreinterpretq_s32_u8(A), vreinterpretq_s32_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse4.1"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_cmpgt_epi32(
@@ -827,6 +1064,14 @@ pub fn _mm_cmpgt_epi32(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_max_epi32` from `minibwa/s2n-lite.h:51`.
 #[inline(always)]
 pub fn _mm_max_epi32(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s32(vmaxq_s32(vreinterpretq_s32_u8(A), vreinterpretq_s32_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse4.1"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_max_epi32(
@@ -854,6 +1099,14 @@ pub fn _mm_max_epi32(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_add_epi32` from `minibwa/s2n-lite.h:52`.
 #[inline(always)]
 pub fn _mm_add_epi32(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s32(vaddq_s32(vreinterpretq_s32_u8(A), vreinterpretq_s32_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_add_epi32(
@@ -881,6 +1134,14 @@ pub fn _mm_add_epi32(a: __m128i, b: __m128i) -> __m128i {
 /// Original C static function `_mm_sub_epi32` from `minibwa/s2n-lite.h:53`.
 #[inline(always)]
 pub fn _mm_sub_epi32(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(non_snake_case)]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vreinterpretq_u8_s32(vsubq_s32(vreinterpretq_s32_u8(A), vreinterpretq_s32_u8(B))));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
     unsafe {
         return std::mem::transmute(std::arch::x86::_mm_sub_epi32(
@@ -932,6 +1193,11 @@ pub fn _mm_insert_epi32<const IMM8: i32>(a: __m128i, b: i32) -> __m128i {
 #[inline(always)]
 pub fn _mm_prefetch(ptr: *const u8, hint: i32) {
     let _ = hint;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // PRFM is a hint: it never faults, whatever the address.
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
     #[cfg(all(target_arch = "x86", target_feature = "sse"))]
     unsafe {
         std::arch::x86::_mm_prefetch::<{ std::arch::x86::_MM_HINT_T0 }>(ptr as *const i8);
@@ -942,7 +1208,7 @@ pub fn _mm_prefetch(ptr: *const u8, hint: i32) {
     }
     #[cfg(not(any(
         all(target_arch = "x86", target_feature = "sse"),
-        target_arch = "x86_64"
+        target_arch = "x86_64", target_arch = "aarch64"
     )))]
     {
         let _ = ptr;
@@ -952,6 +1218,28 @@ pub fn _mm_prefetch(ptr: *const u8, hint: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_register_byte_shifts_and_movemask() {
+        let a: __m128i = core::array::from_fn(|i| (i as u8 + 1) | if i % 3 == 0 { 0x80 } else { 0 });
+        fn sl(a: &__m128i, n: usize) -> __m128i {
+            core::array::from_fn(|i| if i >= n { a[i - n] } else { 0 })
+        }
+        fn sr(a: &__m128i, n: usize) -> __m128i {
+            core::array::from_fn(|i| if i + n < 16 { a[i + n] } else { 0 })
+        }
+        assert_eq!(_mm_slli_si128::<0>(a), sl(&a, 0));
+        assert_eq!(_mm_slli_si128::<1>(a), sl(&a, 1));
+        assert_eq!(_mm_slli_si128::<2>(a), sl(&a, 2));
+        assert_eq!(_mm_slli_si128::<15>(a), sl(&a, 15));
+        assert_eq!(_mm_slli_si128::<16>(a), [0; 16]);
+        assert_eq!(_mm_srli_si128::<0>(a), sr(&a, 0));
+        assert_eq!(_mm_srli_si128::<1>(a), sr(&a, 1));
+        assert_eq!(_mm_srli_si128::<15>(a), sr(&a, 15));
+        assert_eq!(_mm_srli_si128::<16>(a), [0; 16]);
+        let expected = (0..16).filter(|i| i % 3 == 0).fold(0i32, |m, i| m | (1 << i));
+        assert_eq!(_mm_movemask_epi8(a), expected);
+    }
 
     #[test]
     fn byte_lanes_match_wrapping_saturating_and_masks() {
