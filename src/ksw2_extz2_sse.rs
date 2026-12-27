@@ -446,8 +446,25 @@ pub fn ksw_extz2_sse(
         }
         // C declares x1/v1 as int8_t, so `_mm_cvtsi32_si128(x1)` sign-extends
         // on the first block; later blocks use a zero-extended byte (`tmp`).
+        #[cfg(target_arch = "x86_64")]
         let mut x1_lane = x1 as i8 as i32;
+        #[cfg(target_arch = "x86_64")]
         let mut v1_lane = v1 as i8 as i32;
+        // Vector carries: lane 15 holds the previous block's last byte.
+        // `*_fix` reproduces C's sign extension of the first block's int8
+        // carry into lanes 1..3 (zero unless the byte is negative).
+        #[cfg(not(target_arch = "x86_64"))]
+        let (mut x_prev, mut v_prev, mut x_fix, mut v_fix) = {
+            let mut xp = [0u8; 16];
+            xp[15] = x1 as u8;
+            let mut vp = [0u8; 16];
+            vp[15] = v1 as u8;
+            let mut xf = s2n_lite::_mm_cvtsi32_si128(x1 as i8 as i32);
+            xf[0] = 0;
+            let mut vf = s2n_lite::_mm_cvtsi32_si128(v1 as i8 as i32);
+            vf[0] = 0;
+            (xp, vp, xf, vf)
+        };
         for block in st_block..=en_block {
             let base = block as usize * 16;
             #[cfg(target_arch = "x86_64")]
@@ -546,17 +563,13 @@ pub fn ksw_extz2_sse(
                 let old_v = unsafe { load16_at(&v, base) };
                 let old_u = unsafe { load16_at(&u, base) };
                 let old_y = unsafe { load16_at(&y, base) };
-                let old_x_tail = old_x[15];
-                let old_v_tail = old_v[15];
                 let s_block = unsafe { load16_at(&s, base) };
-                let xt1 = s2n_lite::_mm_or_si128(
-                    s2n_lite::_mm_slli_si128::<1>(old_x),
-                    s2n_lite::_mm_cvtsi32_si128(x1_lane),
-                );
-                let vt1 = s2n_lite::_mm_or_si128(
-                    s2n_lite::_mm_slli_si128::<1>(old_v),
-                    s2n_lite::_mm_cvtsi32_si128(v1_lane),
-                );
+                let xt1 = s2n_lite::_mm_or_si128(s2n_lite::alignr15(old_x, x_prev), x_fix);
+                let vt1 = s2n_lite::_mm_or_si128(s2n_lite::alignr15(old_v, v_prev), v_fix);
+                x_prev = old_x;
+                v_prev = old_v;
+                x_fix = [0u8; 16];
+                v_fix = [0u8; 16];
                 let ut = old_u;
                 let mut z = s2n_lite::_mm_add_epi8(s_block, qe2_v);
                 let mut a = s2n_lite::_mm_add_epi8(xt1, vt1);
@@ -606,8 +619,6 @@ pub fn ksw_extz2_sse(
                         dst.write(byte);
                     }
                 }
-                x1_lane = i32::from(old_x_tail);
-                v1_lane = i32::from(old_v_tail);
                 continue;
             }
         }
@@ -665,7 +676,21 @@ pub fn ksw_extz2_sse(
                         max_h_v_n = blendv_epi8_native(max_h_v_n, h_v, gt);
                         max_t_v_n = blendv_epi8_native(max_t_v_n, t_v, gt);
                     }
-                    #[cfg(not(target_arch = "x86_64"))]
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use core::arch::aarch64::*;
+                        let hp = h_ptr.add(base);
+                        let w = std::ptr::read_unaligned(v_ptr.add(base).cast::<u32>());
+                        let v_v = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(w as u64)))));
+                        let h_v = vsubq_s32(vaddq_s32(vld1q_s32(hp), v_v), vdupq_n_s32(qe));
+                        vst1q_s32(hp, h_v);
+                        let mh: int32x4_t = std::mem::transmute(max_h_v);
+                        let mt: int32x4_t = std::mem::transmute(max_t_v);
+                        let gt = vcgtq_s32(h_v, mh);
+                        max_h_v = std::mem::transmute(vmaxq_s32(mh, h_v));
+                        max_t_v = std::mem::transmute(vbslq_s32(gt, vdupq_n_s32(t), mt));
+                    }
+                    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
                     {
                         let mut h_v = unsafe { load_i32x4_at(&h, base) };
                         let v_v = s2n_lite::_mm_setr_epi32(

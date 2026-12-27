@@ -1239,6 +1239,10 @@ mod tests {
         assert_eq!(_mm_srli_si128::<16>(a), [0; 16]);
         let expected = (0..16).filter(|i| i % 3 == 0).fold(0i32, |m, i| m | (1 << i));
         assert_eq!(_mm_movemask_epi8(a), expected);
+        let b: __m128i = core::array::from_fn(|i| 0xa0 + i as u8);
+        let mut want = sl(&a, 1);
+        want[0] = b[15];
+        assert_eq!(alignr15(a, b), want);
     }
 
     #[test]
@@ -1319,4 +1323,20 @@ mod tests {
         );
         _mm_prefetch(inserted32.as_ptr(), 0);
     }
+}
+
+/// SSSE3 `_mm_alignr_epi8(a, b, 15)`: `[b[15], a[0..15]]` (i.e. `slli(a,1) | b>>15`).
+#[inline(always)]
+pub fn alignr15(a: __m128i, b: __m128i) -> __m128i {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let A: uint8x16_t = std::mem::transmute(a);
+        let B: uint8x16_t = std::mem::transmute(b);
+        return std::mem::transmute::<uint8x16_t, __m128i>(vextq_u8::<15>(B, A));
+    }
+    let mut r = [0u8; 16];
+    r[0] = b[15];
+    r[1..].copy_from_slice(&a[..15]);
+    r
 }

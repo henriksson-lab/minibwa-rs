@@ -612,11 +612,11 @@ pub fn ksw_extd2_sse(
         #[cfg(target_arch = "x86_64")]
         let mut v1_v = unsafe { std::arch::x86_64::_mm_cvtsi32_si128(v1 as i32) };
         #[cfg(not(target_arch = "x86_64"))]
-        let mut x1_lane = x1;
+        let mut x1_lane = { let mut a = [0u8; 16]; a[15] = x1; a };
         #[cfg(not(target_arch = "x86_64"))]
-        let mut x21_lane = x21;
+        let mut x21_lane = { let mut a = [0u8; 16]; a[15] = x21; a };
         #[cfg(not(target_arch = "x86_64"))]
-        let mut v1_lane = v1;
+        let mut v1_lane = { let mut a = [0u8; 16]; a[15] = v1; a };
         for block in st_block..=en_block {
             let base = block as usize * 16;
             #[cfg(target_arch = "x86_64")]
@@ -839,22 +839,10 @@ pub fn ksw_extd2_sse(
                 let old_y2 = unsafe { load16_at(&y2, base) };
                 let old_u = unsafe { load16_at(&u, base) };
                 let old_v = unsafe { load16_at(&v, base) };
-                let old_x_tail = old_x[15];
-                let old_x2_tail = old_x2[15];
-                let old_v_tail = old_v[15];
                 let s_block = unsafe { load16_at(&s, base) };
-                let xt1 = s2n_lite::_mm_or_si128(
-                    s2n_lite::_mm_slli_si128::<1>(old_x),
-                    s2n_lite::_mm_cvtsi32_si128(x1_lane as i32),
-                );
-                let x2t1 = s2n_lite::_mm_or_si128(
-                    s2n_lite::_mm_slli_si128::<1>(old_x2),
-                    s2n_lite::_mm_cvtsi32_si128(x21_lane as i32),
-                );
-                let vt1 = s2n_lite::_mm_or_si128(
-                    s2n_lite::_mm_slli_si128::<1>(old_v),
-                    s2n_lite::_mm_cvtsi32_si128(v1_lane as i32),
-                );
+                let xt1 = s2n_lite::alignr15(old_x, x1_lane);
+                let x2t1 = s2n_lite::alignr15(old_x2, x21_lane);
+                let vt1 = s2n_lite::alignr15(old_v, v1_lane);
                 let ut = old_u;
                 let mut z = s_block;
                 let mut a = s2n_lite::_mm_add_epi8(xt1, vt1);
@@ -1008,9 +996,9 @@ pub fn ksw_extd2_sse(
                         dst.write(byte);
                     }
                 }
-                x1_lane = old_x_tail;
-                x21_lane = old_x2_tail;
-                v1_lane = old_v_tail;
+                x1_lane = old_x;
+                x21_lane = old_x2;
+                v1_lane = old_v;
                 continue;
             }
         }
@@ -1061,7 +1049,22 @@ pub fn ksw_extd2_sse(
                         max_t_v = blendv_epi8_native(max_t_v, t_v, gt);
                         t_v = std::arch::x86_64::_mm_add_epi32(t_v, t4_v);
                     }
-                    #[cfg(not(target_arch = "x86_64"))]
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use core::arch::aarch64::*;
+                        let hp = h_ptr.add(base);
+                        let w = std::ptr::read_unaligned(v_ptr.add(base).cast::<u32>());
+                        let v8x8 = vcreate_s8(w as u64);
+                        let v_v = vmovl_s16(vget_low_s16(vmovl_s8(v8x8)));
+                        let h_v = vaddq_s32(vld1q_s32(hp), v_v);
+                        vst1q_s32(hp, h_v);
+                        let mh: int32x4_t = std::mem::transmute(max_h_v);
+                        let mt: int32x4_t = std::mem::transmute(max_t_v);
+                        let gt = vcgtq_s32(h_v, mh);
+                        max_h_v = std::mem::transmute(vmaxq_s32(mh, h_v));
+                        max_t_v = std::mem::transmute(vbslq_s32(gt, vdupq_n_s32(t), mt));
+                    }
+                    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
                     {
                         let mut h_v = unsafe { load_i32x4_at(&h, base) };
                         let v_v = s2n_lite::_mm_setr_epi32(
