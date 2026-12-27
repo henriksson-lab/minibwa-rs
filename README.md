@@ -51,7 +51,7 @@ python3 tools/benchmark_zenodo_20097931.py \
 
 | Step | C wall | Rust wall | Rust/C wall | C user | Rust user | C system | Rust system | C RSS | Rust RSS | Rust/C RSS | Parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Index (`index -l`) | 2337.6 s | 5768.5 s | 2.47x | 2329.0 s | 2588.9 s | 5.0 s | 30.4 s | 12,048,496 KB | 11,610,496 KB | 0.96x | `.mbw` identical, `.l2b` differs (intended) |
+| Index (`index -l`) | 2337.6 s | 5768.5 s\* | 2.47x\* | 2329.0 s | 2588.9 s | 5.0 s | 30.4 s | 12,048,496 KB | 11,610,496 KB | 0.96x | `.mbw` identical, `.l2b` differs (intended) |
 | WGS paired-end 1M | 7.16 s | 21.81 s | 3.05x | 95.5 s | 324.2 s | 1.7 s | 1.8 s | 8,937,712 KB | 8,389,840 KB | 0.94x | 22 of 2.01M lines differ |
 | Hi-C paired-end 1M | 9.95 s | 32.22 s | 3.24x | 137.1 s | 485.6 s | 2.2 s | 2.2 s | 9,267,344 KB | 8,598,928 KB | 0.93x | 12 of 2.38M lines differ |
 | HiFi 10k | 6.24 s | 24.25 s | 3.89x | 74.7 s | 327.7 s | 1.4 s | 2.5 s | 9,672,000 KB | 9,798,304 KB | 1.01x | 16 of 11k lines differ |
@@ -63,10 +63,16 @@ fixes upstream bugs instead of replicating them (see `UPSTREAM_BUGS.md` and
 `N` in the `.l2b`, so that file differs from C's, and alignments over it can
 differ. The benchmark tool therefore exits with status 2.
 
-On this arm64 machine the Rust mapper uses 3-4x the CPU time of C, and the
-low-memory index build takes 2.5x the wall time with about the same CPU time.
-The earlier Linux results below did not show this gap, so the slowdown appears
-specific to this platform and is under investigation.
+\* The machine idle-slept for about 3,120 s during the Rust index build
+(`pmset -g log`), so that wall time is inflated; compare CPU time instead (Rust
+uses about 11% more). The benchmark tool now wraps commands in `caffeinate` on
+macOS.
+
+On this arm64 machine the Rust mapper uses 3-4x the CPU time of C. Profiling
+traced this to `src/s2n_lite.rs`: its SSE emulation has native code only for
+x86, so on arm64 the ksw2 alignment kernels run as scalar per-lane loops, and
+`_mm_prefetch` is a no-op, so BWT seeding loses its prefetches. The earlier
+Linux results below did not show this gap.
 
 ### 2026-08-03: Linux, C commit ebc59ea (historical)
 

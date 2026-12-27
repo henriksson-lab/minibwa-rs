@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import re
 import subprocess
 import sys
@@ -116,6 +117,9 @@ def run(args: list[str], stdout: Path, stderr: Path, time_file: Path) -> int:
     # GNU time takes -v; BSD/macOS time takes -l (and prints a different format).
     time_flag = "-l" if platform.system() == "Darwin" else "-v"
     command = ["/usr/bin/time", time_flag, "-o", str(time_file), *args]
+    if platform.system() == "Darwin" and shutil.which("caffeinate"):
+        # Idle sleep counts as wall time but not CPU time; keep the machine awake.
+        command = ["caffeinate", "-i", "-s", *command]
     env = dict(os.environ, LC_ALL="C")
     with stdout.open("wb") as out, stderr.open("wb") as err:
         proc = subprocess.run(command, stdout=out, stderr=err, env=env)
