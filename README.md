@@ -21,28 +21,60 @@ This is a Rust translation of minibwa at [upstream commit `18bd00aaa868`](https:
 
 ## Benchmark snapshot
 
-The original benchmark used minibwa C commit
-`ebc59eaff045898c6a9daed4689302547d1326cb`.
-
 This is a development benchmark used to check translation parity, not a general
-performance claim. The recorded run mapped realistic human read fixtures from
-Zenodo record 20097931 against whole-genome GRCh38 indexes, with PAF output
-enabled. Timings were captured with `/usr/bin/time -v`; both binaries were
-release builds using mimalloc, and prebuilt normal low-memory indexes were
-reused with `--skip-index`.
+performance claim. It maps realistic human read fixtures from Zenodo record
+20097931 against whole-genome GRCh38 (UCSC hg38) normal low-memory indexes,
+with PAF output enabled. Both binaries are release builds using mimalloc.
 
-The 2026-08-03 rerun used freshly downloaded and checksum-verified reads from
-Zenodo record 20097931. It reused the prebuilt GRCh38 normal low-memory indexes
-from the earlier README benchmark directories with `--skip-index`; the raw
-GRCh38 reference is only needed when rebuilding those indexes. A fresh
-from-scratch data preparation can be started with:
+### 2026-12-27: arm64 (Apple silicon), C commit 18bd00a (r429)
+
+Machine: macOS on arm64, 18 cores, 64 GB RAM; 16 threads; timings from macOS
+`/usr/bin/time -l`. The C binary was built from upstream commit
+`18bd00aaa868` with `-O3` and mimalloc; each implementation built its own
+index.
 
 ```sh
 python3 tools/download_zenodo_record.py --record 20097931 -o .tmp/zenodo-20097931
 mkdir -p .tmp/large-real/human_grch38
 curl -L https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz \
   -o .tmp/large-real/human_grch38/ref.fa.gz
+python3 tools/benchmark_zenodo_20097931.py \
+  --data-dir .tmp/zenodo-20097931 \
+  --out-dir .tmp/bench-t16 \
+  --threads 16 \
+  --c-bin minibwa/minibwa \
+  --rust-bin target/release/minibwa-rs \
+  --skip-build \
+  --allocator mimalloc \
+  --datasets wgs hic hifi ont
 ```
+
+| Step | C wall | Rust wall | Rust/C wall | C user | Rust user | C system | Rust system | C RSS | Rust RSS | Rust/C RSS | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Index (`index -l`) | 2337.6 s | 5768.5 s | 2.47x | 2329.0 s | 2588.9 s | 5.0 s | 30.4 s | 12,048,496 KB | 11,610,496 KB | 0.96x | `.mbw` identical, `.l2b` differs (intended) |
+| WGS paired-end 1M | 7.16 s | 21.81 s | 3.05x | 95.5 s | 324.2 s | 1.7 s | 1.8 s | 8,937,712 KB | 8,389,840 KB | 0.94x | 22 of 2.01M lines differ |
+| Hi-C paired-end 1M | 9.95 s | 32.22 s | 3.24x | 137.1 s | 485.6 s | 2.2 s | 2.2 s | 9,267,344 KB | 8,598,928 KB | 0.93x | 12 of 2.38M lines differ |
+| HiFi 10k | 6.24 s | 24.25 s | 3.89x | 74.7 s | 327.7 s | 1.4 s | 2.5 s | 9,672,000 KB | 9,798,304 KB | 1.01x | 16 of 11k lines differ |
+| ONT 10k | 7.78 s | 28.67 s | 3.69x | 101.5 s | 405.5 s | 1.7 s | 2.7 s | 10,018,688 KB | 9,866,864 KB | 0.98x | 18 of 14k lines differ |
+
+Output is no longer expected to be byte-identical, because this translation
+fixes upstream bugs instead of replicating them (see `UPSTREAM_BUGS.md` and
+`DECISIONS.md`). For example, a trailing `N` run in the reference is stored as
+`N` in the `.l2b`, so that file differs from C's, and alignments over it can
+differ. The benchmark tool therefore exits with status 2.
+
+On this arm64 machine the Rust mapper uses 3-4x the CPU time of C, and the
+low-memory index build takes 2.5x the wall time with about the same CPU time.
+The earlier Linux results below did not show this gap, so the slowdown appears
+specific to this platform and is under investigation.
+
+### 2026-08-03: Linux, C commit ebc59ea (historical)
+
+This earlier run used minibwa C commit
+`ebc59eaff045898c6a9daed4689302547d1326cb` and an earlier version of this
+translation, on a different Linux machine. Timings were captured with
+`/usr/bin/time -v`, and prebuilt normal low-memory indexes were reused with
+`--skip-index`.
 
 20 mapping threads:
 

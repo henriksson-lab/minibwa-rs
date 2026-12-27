@@ -9,6 +9,7 @@ import filecmp
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -112,9 +113,12 @@ def parse_args() -> argparse.Namespace:
 
 def run(args: list[str], stdout: Path, stderr: Path, time_file: Path) -> int:
     stdout.parent.mkdir(parents=True, exist_ok=True)
-    command = ["/usr/bin/time", "-v", "-o", str(time_file), *args]
+    # GNU time takes -v; BSD/macOS time takes -l (and prints a different format).
+    time_flag = "-l" if platform.system() == "Darwin" else "-v"
+    command = ["/usr/bin/time", time_flag, "-o", str(time_file), *args]
+    env = dict(os.environ, LC_ALL="C")
     with stdout.open("wb") as out, stderr.open("wb") as err:
-        proc = subprocess.run(command, stdout=out, stderr=err)
+        proc = subprocess.run(command, stdout=out, stderr=err, env=env)
     return proc.returncode
 
 
@@ -151,6 +155,12 @@ def parse_time(path: Path) -> tuple[float | None, float | None, float | None, in
     system = find_float(text, r"System time \(seconds\): ([0-9.]+)")
     rss = find_int(text, r"Maximum resident set size \(kbytes\): ([0-9]+)")
     wall = parse_elapsed(find_text(text, r"Elapsed \(wall clock\) time.*: ([^\n]+)"))
+    bsd = re.search(r"([0-9.]+) real\s+([0-9.]+) user\s+([0-9.]+) sys", text)
+    if bsd:
+        # BSD/macOS `time -l`: seconds, and peak RSS in bytes.
+        wall, user, system = (float(x) for x in bsd.groups())
+        rss_bytes = find_int(text, r"([0-9]+)\s+maximum resident set size")
+        rss = rss_bytes // 1024 if rss_bytes is not None else None
     return wall, user, system, rss
 
 
