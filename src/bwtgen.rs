@@ -133,12 +133,26 @@ pub struct BWTInc {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BWTIncScratch {
     pub sortedRank: Vec<bgint_t>,
-    pub seq: Vec<bgint_t>,
-    pub relativeRank: Vec<bgint_t>,
     pub insertBwt: Vec<u32>,
     /// The BWT buffer of the previous iteration, reused as the next merge
     /// target.
     pub spareBwt: Vec<u32>,
+    /// Words the final BWT needs (with padding). Both BWT buffers are
+    /// allocated at this capacity once, so growing them never reallocates
+    /// and copies (which would briefly hold two copies).
+    pub finalBwtWords: usize,
+}
+
+/// Returns a BWT buffer of `len` words taken from `buf`, allocated at
+/// `final_words` capacity on first use. Contents are stale; see the caller.
+fn take_bwt_buffer(buf: &mut Vec<u32>, len: usize, final_words: usize) -> Vec<u32> {
+    let mut v = std::mem::take(buf);
+    v.truncate(len);
+    if v.capacity() < len {
+        v.reserve_exact(final_words.max(len) - v.len());
+    }
+    v.resize(len, 0);
+    v
 }
 
 /// Takes `buf` out of the scratch and returns it zero-filled with `len`
@@ -1979,7 +1993,11 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
         }
         newInverseSa0 = relativeRank[0];
 
-        mergedBwt = vec![0u32; mergedBwtSizeInWord as usize + 1];
+        mergedBwt = take_bwt_buffer(
+            &mut Vec::new(),
+            mergedBwtSizeInWord as usize + 1,
+            bwtInc.scratch.finalBwtWords,
+        );
         initializeVAL(&mut mergedBwt, mergedBwtSizeInWord, 0);
         BWTIncBuildPackedBwt(
             &relativeRank,
@@ -1993,8 +2011,10 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
     } else {
         let num_items = numChar as usize + 1;
         let mut sortedRank = take_zeroed(&mut bwtInc.scratch.sortedRank, num_items);
-        let mut seq = take_zeroed(&mut bwtInc.scratch.seq, num_items);
-        let mut relativeRank = take_zeroed(&mut bwtInc.scratch.relativeRank, num_items);
+        // `seq` and `relativeRank` are freed before the merge, which is the
+        // peak of each iteration, so they are not kept in the scratch.
+        let mut seq = vec![0u64; num_items];
+        let mut relativeRank = vec![0u64; num_items];
 
         firstCharInThisIteration = bwtInc.packedText[0] >> (BITS_IN_WORD - BIT_PER_CHAR);
 
@@ -2065,7 +2085,7 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
         let qs_v = as_qsint_slice_mut(&mut relativeRank[..numChar as usize + 1]);
         let qs_i = as_qsint_slice_mut(&mut seq[..numChar as usize + 1]);
         QSufSortSuffixSort(qs_v, qs_i, numChar as i64, numChar as i64, 1, 1);
-        bwtInc.scratch.seq = seq;
+        drop(seq);
 
         let newInverseSa0RelativeRank = relativeRank[0];
         newInverseSa0 = sortedRank[newInverseSa0RelativeRank as usize] + newInverseSa0RelativeRank;
@@ -2078,15 +2098,22 @@ pub unsafe fn BWTIncConstruct(bwtInc: &mut BWTInc, numChar: bgint_t) -> std::io:
             numChar,
             &bwtInc.cumulativeCountInCurrentBuild,
         );
-        bwtInc.scratch.relativeRank = relativeRank;
+        drop(relativeRank);
 
+        // The occurrence counts of the old BWT were last used for the absolute
+        // ranks above and are rebuilt for the merged BWT below. Free them
+        // before the merge to lower peak memory.
+        bwtInc.bwt.occValue = Vec::new();
         // Reuse the previous iteration's BWT buffer as the merge target. Its
         // stale contents need no clearing: the merge assigns (or zeroes before
         // OR-ing) every word up to the end of the merged text and never writes
         // past it, `BWTClearTrailingBwtCode` below zeroes the rest of the
         // resident words, and the two padding words are zeroed here.
-        mergedBwt = std::mem::take(&mut bwtInc.scratch.spareBwt);
-        mergedBwt.truncate(mergedBwtSizeInWord as usize);
+        mergedBwt = take_bwt_buffer(
+            &mut bwtInc.scratch.spareBwt,
+            mergedBwtSizeInWord as usize,
+            bwtInc.scratch.finalBwtWords,
+        );
         mergedBwt.resize(mergedBwtSizeInWord as usize + 2, 0);
         let oldBwt = std::mem::take(&mut bwtInc.bwt.bwtCode);
         // The old BWT is stored rounded up to the occurrence interval plus at
@@ -2213,6 +2240,7 @@ pub fn BWTIncConstructFromPacked(
         initialMaxBuildSize as u32,
         incMaxBuildSize as u32,
     );
+    bwtInc.scratch.finalBwtWords = BWTResidentSizeInWord(totalTextLength) as usize + 2;
     // The first build window must hold at least one word, whatever the block
     // size or the total length. Upstream fails here for block sizes under 16
     // and for references shorter than a word. The first read below still uses
@@ -2366,5 +2394,23 @@ pub fn mb_bwtgen(
     );
     BWTSaveBwtCodeAndOcc(&bwtInc.bwt, &fn_bwt, None)?;
     BWTIncFree(Some(bwtInc));
+    release_freed_memory();
     Ok(())
+}
+
+/// Returns freed memory to the OS before a long step that allocates little
+/// (BWT loading and suffix-array generation). mimalloc purges freed pages only
+/// after a delay and on later allocator calls, which those steps do not make,
+/// so gigabytes of freed buffers stayed dirty in the process footprint.
+pub(crate) fn release_freed_memory() {
+    #[cfg(all(feature = "mimalloc", not(any(windows, target_arch = "wasm32"))))]
+    {
+        use mimalloc as _;
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: `mi_collect` only releases mimalloc's free pages; it is
+        // safe to call at any time from any thread.
+        unsafe { mi_collect(true) };
+    }
 }

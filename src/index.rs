@@ -995,6 +995,7 @@ pub fn main_index<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
                 }
                 let mut bwt = mb_bwt_load_raw(c_bytes_path(&fn_bwt))
                     .ok_or_else(|| index_input_error(&fn_bwt))?;
+                crate::bwtgen::release_freed_memory();
                 try_mb_bwt_gen_sa(&mut bwt, shift)
                     .map_err(|e| index_message(&[b"'", &fn_bwt, format!("': {e}").as_bytes()]))?;
                 try_mb_bwt_save(c_bytes_path(&fn_bwt), &bwt)
@@ -1004,6 +1005,7 @@ pub fn main_index<A: AsRef<[u8]>>(argv: &[A]) -> (i32, Vec<u8>) {
                     build_low_memory_bwt(&fn_l2b, &fn_meth_bwt, &l2b, block_size, true)?;
                     let mut bwt = mb_bwt_load_raw(c_bytes_path(&fn_meth_bwt))
                         .ok_or_else(|| index_input_error(&fn_meth_bwt))?;
+                    crate::bwtgen::release_freed_memory();
                     try_mb_bwt_gen_sa(&mut bwt, shift).map_err(|e| {
                         index_message(&[b"'", &fn_meth_bwt, format!("': {e}").as_bytes()])
                     })?;
