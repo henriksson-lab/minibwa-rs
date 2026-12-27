@@ -2,6 +2,7 @@
 
 This is a Rust translation of minibwa at [upstream commit `18bd00aaa868`](https://github.com/lh3/minibwa/commit/18bd00aaa868529c9dc5357a59d767d17d5da44a) (0.7-r429).
 
+* 2026-12-27: Audit rounds fixed bugs, UB and panics on malformed input, including bugs inherited from upstream (now documented in `UPSTREAM_BUGS.md`; choices to revisit are in `DECISIONS.md`). Output can therefore differ slightly from C. On arm64, native NEON SIMD and prefetch make mapping as fast as C (it was 3-4x slower). The low-memory index build reuses its buffers and has a lower peak memory than C.
 * 2026-12-26: 0.4.0: read names and sequences, reference names, and command-line arguments are raw bytes, so non-UTF-8 input flows through as in C. API change: `mb_bseq1_t::name`/`seq` are `Box<[u8]>`, `l2b_ctg_t::name`/`comm` are `Vec<u8>`/`Option<Vec<u8>>`, and the mapping functions take byte slices for queries and names; command functions such as `main_map`, `main_index` and `mb_map_file` take byte arguments and return `Vec<u8>` output.
 * 2026-12-15: Updated the Rust crate to 0.3.0 and ported upstream through r429.
 * 2026-08-04: Updated to latest minibwa, 0.6
