@@ -73,6 +73,7 @@ pub mod bwtgen;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod cs;
+mod cpu_features;
 mod diag;
 pub mod fastmap;
 pub mod format;
@@ -103,6 +104,6 @@ pub mod mapped_u64;
 pub mod mbpriv;
 pub mod options;
 pub mod pe;
-pub mod s2n_lite;
+pub(crate) mod s2n_lite;
 pub mod seed;
 pub mod stage_time;

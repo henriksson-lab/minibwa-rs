@@ -168,42 +168,44 @@ unsafe fn i32x4_to_array_native(value: std::arch::x86_64::__m128i) -> [i32; 4] {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn blendv_epi8_native(
+unsafe fn blendv_epi8_native<const SSE41: bool>(
     a: std::arch::x86_64::__m128i,
     b: std::arch::x86_64::__m128i,
     mask: std::arch::x86_64::__m128i,
 ) -> std::arch::x86_64::__m128i {
-    #[cfg(target_feature = "sse4.1")]
-    unsafe {
-        std::arch::x86_64::_mm_blendv_epi8(a, b, mask)
-    }
-    #[cfg(not(target_feature = "sse4.1"))]
-    unsafe {
-        let sign = std::arch::x86_64::_mm_cmpgt_epi8(std::arch::x86_64::_mm_setzero_si128(), mask);
-        std::arch::x86_64::_mm_or_si128(
-            std::arch::x86_64::_mm_and_si128(sign, b),
-            std::arch::x86_64::_mm_andnot_si128(sign, a),
-        )
+    if SSE41 {
+        unsafe {
+            std::arch::x86_64::_mm_blendv_epi8(a, b, mask)
+        }
+    } else {
+        unsafe {
+            let sign = std::arch::x86_64::_mm_cmpgt_epi8(std::arch::x86_64::_mm_setzero_si128(), mask);
+            std::arch::x86_64::_mm_or_si128(
+                std::arch::x86_64::_mm_and_si128(sign, b),
+                std::arch::x86_64::_mm_andnot_si128(sign, a),
+            )
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn max_epi8_native(
+unsafe fn max_epi8_native<const SSE41: bool>(
     a: std::arch::x86_64::__m128i,
     b: std::arch::x86_64::__m128i,
 ) -> std::arch::x86_64::__m128i {
-    #[cfg(target_feature = "sse4.1")]
-    unsafe {
-        std::arch::x86_64::_mm_max_epi8(a, b)
-    }
-    #[cfg(not(target_feature = "sse4.1"))]
-    unsafe {
-        let mask = std::arch::x86_64::_mm_cmpgt_epi8(a, b);
-        std::arch::x86_64::_mm_or_si128(
-            std::arch::x86_64::_mm_and_si128(mask, a),
-            std::arch::x86_64::_mm_andnot_si128(mask, b),
-        )
+    if SSE41 {
+        unsafe {
+            std::arch::x86_64::_mm_max_epi8(a, b)
+        }
+    } else {
+        unsafe {
+            let mask = std::arch::x86_64::_mm_cmpgt_epi8(a, b);
+            std::arch::x86_64::_mm_or_si128(
+                std::arch::x86_64::_mm_and_si128(mask, a),
+                std::arch::x86_64::_mm_andnot_si128(mask, b),
+            )
+        }
     }
 }
 
@@ -226,6 +228,57 @@ unsafe fn max_epi8_native(
 ///
 /// Original C global function `ksw_extz2_sse` from `minibwa/ksw2_extz2_sse.c:16`.
 pub fn ksw_extz2_sse(
+    km: (),
+    qlen: i32,
+    query: &[u8],
+    tlen: i32,
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: i32,
+    ez: &mut ksw_extz_t,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu_features::has_sse41() {
+        // SAFETY: the CPU supports SSE4.1 (checked above).
+        unsafe { ksw_extz2_sse_sse41(km, qlen, query, tlen, target, m, mat, q, e, w, zdrop, end_bonus, flag, ez) };
+        return;
+    }
+    ksw_extz2_sse_impl::<false>(km, qlen, query, tlen, target, m, mat, q, e, w, zdrop, end_bonus, flag, ez);
+}
+
+/// # Safety
+/// The CPU must support SSE4.1.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn ksw_extz2_sse_sse41(
+    km: (),
+    qlen: i32,
+    query: &[u8],
+    tlen: i32,
+    target: &[u8],
+    m: i8,
+    mat: &[i8],
+    q: i8,
+    e: i8,
+    w: i32,
+    zdrop: i32,
+    end_bonus: i32,
+    flag: i32,
+    ez: &mut ksw_extz_t,
+) {
+    ksw_extz2_sse_impl::<true>(km, qlen, query, tlen, target, m, mat, q, e, w, zdrop, end_bonus, flag, ez);
+}
+
+/// Kernel body. `SSE41` selects SSE4.1 instructions on x86_64; it must only be
+/// `true` when the body is inlined into a function compiled with SSE4.1.
+#[inline(always)]
+fn ksw_extz2_sse_impl<const SSE41: bool>(
     km: (),
     qlen: i32,
     query: &[u8],
@@ -410,8 +463,8 @@ pub fn ksw_extz2_sse(
                     let sq_wild = std::arch::x86_64::_mm_cmpeq_epi8(sq, wildcard_v_n);
                     let st_wild = std::arch::x86_64::_mm_cmpeq_epi8(stq, wildcard_v_n);
                     let wild = std::arch::x86_64::_mm_or_si128(sq_wild, st_wild);
-                    let mut score = blendv_epi8_native(sc_mis_v_n, sc_mch_v_n, eq);
-                    score = blendv_epi8_native(score, sc_n_v_n, wild);
+                    let mut score = blendv_epi8_native::<SSE41>(sc_mis_v_n, sc_mch_v_n, eq);
+                    score = blendv_epi8_native::<SSE41>(score, sc_n_v_n, wild);
                     storeu128_u8(&mut s, t_usize, score);
                 }
                 #[cfg(not(target_arch = "x86_64"))]
@@ -494,17 +547,17 @@ pub fn ksw_extz2_sse(
                         std::arch::x86_64::_mm_cmpgt_epi8(a, z),
                         flag1_v_n,
                     );
-                    z = max_epi8_native(z, a);
+                    z = max_epi8_native::<SSE41>(z, a);
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(b, z);
-                    d = blendv_epi8_native(d, flag2_v_n, tmp);
+                    d = blendv_epi8_native::<SSE41>(d, flag2_v_n, tmp);
                 } else {
                     d = std::arch::x86_64::_mm_andnot_si128(
                         std::arch::x86_64::_mm_cmpgt_epi8(z, a),
                         flag1_v_n,
                     );
-                    z = max_epi8_native(z, a);
+                    z = max_epi8_native::<SSE41>(z, a);
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(z, b);
-                    d = blendv_epi8_native(flag2_v_n, d, tmp);
+                    d = blendv_epi8_native::<SSE41>(flag2_v_n, d, tmp);
                 }
                 z = std::arch::x86_64::_mm_max_epu8(z, b);
                 z = std::arch::x86_64::_mm_min_epu8(z, max_sc_v_n);
@@ -514,8 +567,8 @@ pub fn ksw_extz2_sse(
                 a = std::arch::x86_64::_mm_sub_epi8(a, z_gap);
                 b = std::arch::x86_64::_mm_sub_epi8(b, z_gap);
                 if !with_cigar {
-                    storeu128_u8(&mut x, base, max_epi8_native(a, zero_v_n));
-                    storeu128_u8(&mut y, base, max_epi8_native(b, zero_v_n));
+                    storeu128_u8(&mut x, base, max_epi8_native::<SSE41>(a, zero_v_n));
+                    storeu128_u8(&mut y, base, max_epi8_native::<SSE41>(b, zero_v_n));
                 } else if (flag & KSW_EZ_RIGHT) == 0 {
                     let tmp = std::arch::x86_64::_mm_cmpgt_epi8(a, zero_v_n);
                     storeu128_u8(&mut x, base, std::arch::x86_64::_mm_and_si128(tmp, a));
@@ -673,8 +726,8 @@ pub fn ksw_extz2_sse(
                         storeu128_i32(&mut h, base, h_v);
                         let t_v = std::arch::x86_64::_mm_set1_epi32(t);
                         let gt = std::arch::x86_64::_mm_cmpgt_epi32(h_v, max_h_v_n);
-                        max_h_v_n = blendv_epi8_native(max_h_v_n, h_v, gt);
-                        max_t_v_n = blendv_epi8_native(max_t_v_n, t_v, gt);
+                        max_h_v_n = blendv_epi8_native::<SSE41>(max_h_v_n, h_v, gt);
+                        max_t_v_n = blendv_epi8_native::<SSE41>(max_t_v_n, t_v, gt);
                     }
                     #[cfg(target_arch = "aarch64")]
                     unsafe {
@@ -1145,5 +1198,85 @@ mod tests {
         );
         assert_eq!(ez.zdropped, 1);
         assert_eq!(ez.score, KSW_NEG_INF);
+    }
+    /// The SSE4.1 copy and the baseline (SSE2) copy of the kernel must agree
+    /// exactly; runtime dispatch picks one of them.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn extz_sse41_and_baseline_paths_agree() {
+        use crate::ksw2::{
+            KSW_EZ_APPROX_DROP, KSW_EZ_APPROX_MAX, KSW_EZ_EXTZ_ONLY, KSW_EZ_GENERIC_SC,
+            KSW_EZ_REV_CIGAR, KSW_EZ_RIGHT, KSW_EZ_SCORE_ONLY,
+        };
+        if !crate::cpu_features::has_sse41() {
+            return;
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as u32
+        };
+        let mut mat = [0i8; 25];
+        for i in 0..5 {
+            for j in 0..5 {
+                mat[i * 5 + j] = if i == 4 || j == 4 {
+                    -1
+                } else if i == j {
+                    2
+                } else {
+                    -4
+                };
+            }
+        }
+        let flags = [
+            0,
+            KSW_EZ_SCORE_ONLY,
+            KSW_EZ_RIGHT,
+            KSW_EZ_GENERIC_SC,
+            KSW_EZ_EXTZ_ONLY,
+            KSW_EZ_APPROX_MAX,
+            KSW_EZ_APPROX_MAX | KSW_EZ_APPROX_DROP,
+            KSW_EZ_REV_CIGAR | KSW_EZ_EXTZ_ONLY,
+        ];
+        for iter in 0..400 {
+            let qlen = 1 + next(300) as usize;
+            let query: Vec<u8> = (0..qlen).map(|_| next(5) as u8).collect();
+            let mut target = Vec::new();
+            for &b in &query {
+                match next(20) {
+                    0 => {}
+                    1 => {
+                        target.push(b);
+                        target.push(next(4) as u8);
+                    }
+                    2 => target.push(next(5) as u8),
+                    _ => target.push(b),
+                }
+            }
+            if target.is_empty() {
+                target.push(0);
+            }
+            let flag = flags[iter % flags.len()];
+            let w = if next(3) == 0 { -1 } else { next(100) as i32 };
+            let zdrop = if next(2) == 0 { -1 } else { 20 + next(200) as i32 };
+            let end_bonus = next(10) as i32;
+            let (tlen, qlen) = (target.len() as i32, qlen as i32);
+            let mut base = ksw_extz_t::default();
+            let mut sse41 = ksw_extz_t::default();
+            ksw_extz2_sse_impl::<false>(
+                (), qlen, &query, tlen, &target, 5, &mat, 4, 2, w, zdrop, end_bonus, flag,
+                &mut base,
+            );
+            // SAFETY: SSE4.1 support was checked above.
+            unsafe {
+                ksw_extz2_sse_sse41(
+                    (), qlen, &query, tlen, &target, 5, &mat, 4, 2, w, zdrop, end_bonus, flag,
+                    &mut sse41,
+                )
+            };
+            assert_eq!(base, sse41, "iter {iter}, flag {flag:#x}, w {w}, zdrop {zdrop}");
+        }
     }
 }

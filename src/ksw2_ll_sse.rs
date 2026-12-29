@@ -22,7 +22,7 @@ pub struct kswq_t {
     pub query: Vec<u8>,
     pub mat: Vec<i8>,
     pub m: i32,
-    pub qp: Vec<[u8; 16]>,
+    pub(crate) qp: Vec<[u8; 16]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,14 +131,14 @@ pub fn ksw_ll_qinit(km: (), size: i32, qlen: i32, query: &[u8], m: i32, mat: &[i
 }
 
 /// Original C static function `ksw_le_u8` from `minibwa/ksw2_ll_sse.c:99`.
-pub fn ksw_le_u8(a: &[u8; 16], b: &[u8; 16]) -> i32 {
+pub(crate) fn ksw_le_u8(a: &[u8; 16], b: &[u8; 16]) -> i32 {
     let diff = crate::s2n_lite::_mm_subs_epu8(*a, *b);
     let eq = crate::s2n_lite::_mm_cmpeq_epi8(diff, crate::s2n_lite::_mm_setzero_si128());
     (crate::s2n_lite::_mm_movemask_epi8(eq) == 0xffff) as i32
 }
 
 /// Original C static function `ksw_max_u8` from `minibwa/ksw2_ll_sse.c:108`.
-pub fn ksw_max_u8(x: &[u8; 16]) -> i32 {
+pub(crate) fn ksw_max_u8(x: &[u8; 16]) -> i32 {
     let mut v = *x;
     v = crate::s2n_lite::_mm_max_epu8(v, crate::s2n_lite::_mm_srli_si128::<8>(v));
     v = crate::s2n_lite::_mm_max_epu8(v, crate::s2n_lite::_mm_srli_si128::<4>(v));
@@ -494,13 +494,13 @@ pub fn ksw_ll_u8_core(
 }
 
 /// Original C static function `ksw_le_epi16` from `minibwa/ksw2_ll_sse.c:224`.
-pub fn ksw_le_epi16(a: [u8; 16], b: [u8; 16]) -> i32 {
+pub(crate) fn ksw_le_epi16(a: [u8; 16], b: [u8; 16]) -> i32 {
     let gt = crate::s2n_lite::_mm_cmpgt_epi16(a, b);
     (crate::s2n_lite::_mm_movemask_epi8(gt) == 0) as i32
 }
 
 /// Original C static function `ksw_max_i16` from `minibwa/ksw2_ll_sse.c:233`.
-pub fn ksw_max_i16(x: [u8; 16]) -> i32 {
+pub(crate) fn ksw_max_i16(x: [u8; 16]) -> i32 {
     let mut v = x;
     v = crate::s2n_lite::_mm_max_epi16(v, crate::s2n_lite::_mm_srli_si128::<8>(v));
     v = crate::s2n_lite::_mm_max_epi16(v, crate::s2n_lite::_mm_srli_si128::<4>(v));

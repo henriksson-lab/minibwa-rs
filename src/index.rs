@@ -171,51 +171,35 @@ pub fn l2b_g2a(b: u8) -> u8 {
     }
 }
 
-#[cfg(target_arch = "x86")]
+/// # Safety
+/// The CPU must support SSE2; `src` must be readable for 16 bytes and `dst`
+/// writable for 64 bytes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
+#[target_feature(enable = "sse2")]
 unsafe fn mb_unpack_2bit_16bytes_sse2(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "x86")]
     use std::arch::x86::{
         __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128,
         _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi8,
     };
-
-    let x = unsafe { _mm_loadu_si128(src as *const __m128i) };
-    let mask = unsafe { _mm_set1_epi8(3) };
-    let b0 = unsafe { _mm_and_si128(x, mask) };
-    let b1 = unsafe { _mm_and_si128(_mm_srli_epi16::<2>(x), mask) };
-    let b2 = unsafe { _mm_and_si128(_mm_srli_epi16::<4>(x), mask) };
-    let b3 = unsafe { _mm_and_si128(_mm_srli_epi16::<6>(x), mask) };
-
-    let lo01 = unsafe { _mm_unpacklo_epi8(b0, b1) };
-    let lo23 = unsafe { _mm_unpacklo_epi8(b2, b3) };
-    let hi01 = unsafe { _mm_unpackhi_epi8(b0, b1) };
-    let hi23 = unsafe { _mm_unpackhi_epi8(b2, b3) };
-
-    unsafe { _mm_storeu_si128(dst as *mut __m128i, _mm_unpacklo_epi16(lo01, lo23)) };
-    unsafe { _mm_storeu_si128(dst.add(16) as *mut __m128i, _mm_unpackhi_epi16(lo01, lo23)) };
-    unsafe { _mm_storeu_si128(dst.add(32) as *mut __m128i, _mm_unpacklo_epi16(hi01, hi23)) };
-    unsafe { _mm_storeu_si128(dst.add(48) as *mut __m128i, _mm_unpackhi_epi16(hi01, hi23)) };
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn mb_unpack_2bit_16bytes_sse2(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
         __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128,
         _mm_unpackhi_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi8,
     };
 
     let x = unsafe { _mm_loadu_si128(src as *const __m128i) };
-    let mask = unsafe { _mm_set1_epi8(3) };
-    let b0 = unsafe { _mm_and_si128(x, mask) };
-    let b1 = unsafe { _mm_and_si128(_mm_srli_epi16::<2>(x), mask) };
-    let b2 = unsafe { _mm_and_si128(_mm_srli_epi16::<4>(x), mask) };
-    let b3 = unsafe { _mm_and_si128(_mm_srli_epi16::<6>(x), mask) };
+    let mask = _mm_set1_epi8(3);
+    let b0 = _mm_and_si128(x, mask);
+    let b1 = _mm_and_si128(_mm_srli_epi16::<2>(x), mask);
+    let b2 = _mm_and_si128(_mm_srli_epi16::<4>(x), mask);
+    let b3 = _mm_and_si128(_mm_srli_epi16::<6>(x), mask);
 
-    let lo01 = unsafe { _mm_unpacklo_epi8(b0, b1) };
-    let lo23 = unsafe { _mm_unpacklo_epi8(b2, b3) };
-    let hi01 = unsafe { _mm_unpackhi_epi8(b0, b1) };
-    let hi23 = unsafe { _mm_unpackhi_epi8(b2, b3) };
+    let lo01 = _mm_unpacklo_epi8(b0, b1);
+    let lo23 = _mm_unpacklo_epi8(b2, b3);
+    let hi01 = _mm_unpackhi_epi8(b0, b1);
+    let hi23 = _mm_unpackhi_epi8(b2, b3);
 
     unsafe { _mm_storeu_si128(dst as *mut __m128i, _mm_unpacklo_epi16(lo01, lo23)) };
     unsafe { _mm_storeu_si128(dst.add(16) as *mut __m128i, _mm_unpackhi_epi16(lo01, lo23)) };
@@ -228,7 +212,7 @@ fn mb_l2b_fill_forward_2bit(seq: &mut [MaybeUninit<u8>], l2b: &l2b_t) {
     let len = l2b.tot_len as usize;
     let mut i = 0usize;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
+    if crate::cpu_features::has_sse2() {
         // SIMD note: SSE2 expands 16 packed input bytes into 64 two-bit bases.
         let simd_len = len & !63usize;
         let src = l2b.pac.as_ptr() as *const u8;
@@ -249,7 +233,7 @@ fn mb_l2b_fill_reverse_complement_2bit(seq: &mut [MaybeUninit<u8>], l2b: &l2b_t)
     let mut src_end = len;
     let mut dst = 0usize;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
+    if crate::cpu_features::has_sse2() {
         while src_end & 63 != 0 {
             src_end -= 1;
             seq[dst].write(3 - l2b_get0(l2b, src_end as u64) as u8);
@@ -278,7 +262,7 @@ fn mb_l2b_fill_forward_meth_2bit(seq: &mut [MaybeUninit<u8>], l2b: &l2b_t, is_g2
     let len = l2b.tot_len as usize;
     let mut i = 0usize;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
+    if crate::cpu_features::has_sse2() {
         let simd_len = len & !63usize;
         let src = l2b.pac.as_ptr() as *const u8;
         while i < simd_len {
@@ -308,7 +292,7 @@ fn mb_l2b_fill_reverse_meth_2bit(seq: &mut [MaybeUninit<u8>], l2b: &l2b_t, is_g2
     let mut src_end = len;
     let mut dst = 0usize;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
+    if crate::cpu_features::has_sse2() {
         while src_end & 63 != 0 {
             src_end -= 1;
             let b = l2b_get0(l2b, src_end as u64) as u8;

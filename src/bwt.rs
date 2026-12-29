@@ -1079,6 +1079,26 @@ pub fn mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) {
 /// cycles; the walk then leaves SA samples unset and the saved index would be
 /// unusable. The check is O(1).
 pub fn try_mb_bwt_gen_sa(bwt: &mut mb_bwt_t, sa_bit: u32) -> io::Result<()> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if crate::cpu_features::has_popcnt() {
+        // SAFETY: the CPU supports popcnt (checked above).
+        return unsafe { try_mb_bwt_gen_sa_popcnt(bwt, sa_bit) };
+    }
+    try_mb_bwt_gen_sa_impl(bwt, sa_bit)
+}
+
+/// `try_mb_bwt_gen_sa` compiled with hardware popcnt for the rank queries.
+///
+/// # Safety
+/// The CPU must support popcnt.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn try_mb_bwt_gen_sa_popcnt(bwt: &mut mb_bwt_t, sa_bit: u32) -> io::Result<()> {
+    try_mb_bwt_gen_sa_impl(bwt, sa_bit)
+}
+
+#[inline(always)]
+fn try_mb_bwt_gen_sa_impl(bwt: &mut mb_bwt_t, sa_bit: u32) -> io::Result<()> {
     assert!(!bwt.data.is_empty());
     drop(std::mem::take(&mut bwt.sa));
     bwt.sa_bit = sa_bit;
@@ -1147,6 +1167,39 @@ pub fn mb_bwt_sa_batch(km: (), bwt: &mb_bwt_t, n: i64, x: &mut [u64]) {
 
 #[inline]
 pub fn mb_bwt_sa_batch_with_scratch(
+    _km: (),
+    bwt: &mb_bwt_t,
+    n: i64,
+    x: &mut [u64],
+    z: &mut Vec<(u64, u64)>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if crate::cpu_features::has_popcnt() {
+        // SAFETY: the CPU supports popcnt (checked above).
+        return unsafe { mb_bwt_sa_batch_with_scratch_popcnt(_km, bwt, n, x, z) };
+    }
+    mb_bwt_sa_batch_with_scratch_impl(_km, bwt, n, x, z)
+}
+
+/// `mb_bwt_sa_batch_with_scratch` compiled with hardware popcnt for the rank
+/// queries.
+///
+/// # Safety
+/// The CPU must support popcnt.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn mb_bwt_sa_batch_with_scratch_popcnt(
+    _km: (),
+    bwt: &mb_bwt_t,
+    n: i64,
+    x: &mut [u64],
+    z: &mut Vec<(u64, u64)>,
+) {
+    mb_bwt_sa_batch_with_scratch_impl(_km, bwt, n, x, z)
+}
+
+#[inline(always)]
+fn mb_bwt_sa_batch_with_scratch_impl(
     _km: (),
     bwt: &mb_bwt_t,
     n: i64,

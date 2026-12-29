@@ -214,3 +214,38 @@ Round 6:
 Not verified in round 1: big-endian and 32-bit x86 (type-checked only),
 creating non-UTF-8 file names (macOS refuses them), and release-build
 performance.
+
+## SIMD runtime dispatch (2026-12-29)
+
+- **D42**: SIMD paths are chosen at run time on x86, so one binary runs on any
+  CPU of its architecture. Kernel bodies are `#[inline(always)]` functions with
+  a `const SSE41: bool` parameter; the public entry point checks
+  `is_x86_feature_detected!` (in `src/cpu_features.rs`) and calls either the
+  baseline copy or a copy wrapped in `#[target_feature(enable = "sse4.1")]`.
+  When the build already enables a feature (`-C target-cpu=...`, or the
+  x86_64 macOS target, whose baseline CPU has SSE4.1), the check folds to a
+  constant. aarch64 needs no check: NEON is part of every aarch64 target.
+  *Alternative:* the `fearless_simd` crate. *Why:* the ksw2 kernels are about
+  1,300 SSE-style calls on one 128-bit register reinterpreted as i8/u8/i16/i32,
+  kept close to C for parity. fearless_simd uses typed vectors and has no
+  movemask or insert/extract, so it would mean rewriting the kernels; it
+  also needs Rust 1.89. Only six operations differ between SSE2 and SSE4.1.
+- **D43**: Dispatched today: ksw2 extd2/extz2 (SSE4.1: `pblendvb`, `pmaxsb`,
+  `pminsb`, `pmaxsd`, `pmovsxbd`); hardware `popcnt` for the suffix-array walk
+  (`try_mb_bwt_gen_sa`, `mb_bwt_sa_batch_with_scratch`); and the SSE2 2-bit
+  unpack in `index.rs`, which on 32-bit x86 used SSE2 unconditionally and would
+  have hit an illegal instruction on a CPU without it. SMEM seeding and
+  k-mer counting are not dispatched: their rank queries use the
+  `rank_aux4` lookup table, and with popcnt enabled they compiled to identical
+  code. ksw_ll uses only SSE2. *Alternative:* dispatch AVX2 too. *Why:* C has
+  no AVX2 kernels, so there is nothing to match.
+- **D44**: 32-bit x86 still picks SSE4.1 in `s2n_lite` at compile time (it
+  takes the generic kernel path, not the x86_64 native one). *Alternative:*
+  carry the const parameter through `s2n_lite`. *Why:* the target is niche;
+  the SSE2 code runs on any CPU that has it.
+- **D45**: SIMD internals are no longer public API: `s2n_lite` is
+  `pub(crate)`, as are `ksw_le_u8`, `ksw_max_u8`, `ksw_le_epi16`,
+  `ksw_max_i16` and `kswq_t::qp` (the striped query profile). Public kernel
+  entry points (`ksw_extd2_sse`, `ksw_extz2_sse`, `ksw_ll_*`) keep their names
+  and signatures, after the C API. This is a breaking change for anyone who
+  used those items.
