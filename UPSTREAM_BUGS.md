@@ -745,12 +745,17 @@ This is harmless on x86 and arm64 in practice, but it is undefined behaviour
 - Evidence: sanitizer
 - Location: map-algo.c:13; ksort.h, KRADIX_SORT_INIT
 - Upstream: found in 18bd00aaa868; latest checked: 18bd00aaa868 (2026-12-31); reported: unknown
-- Port: unknown
+- Port: not-applicable
 - Old ID: B13
 
 `map-algo.c:13` (`KRADIX_SORT_INIT` from `ksort.h`):
 `applying non-zero offset 8 to null pointer`. This is trivial, and returning
 early when `n == 0` fixes it.
+
+The port is not affected. All its radix sorts (`src/lchain.rs`, `src/seed.rs`)
+take slices and work with indices, so there is no pointer arithmetic, and the
+insertion sort used for small inputs does nothing for an empty slice. The other
+sorts are `sort_unstable` of the standard library.
 
 ### MINIBWA-B030: `km_stat_print` swaps the labels for `n_core` and `n_block`
 - Type: logic
