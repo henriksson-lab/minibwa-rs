@@ -47,7 +47,7 @@ required-features = ["cli"]
 flate2 = "1"
 libc = "0.2"
 libm = "0.2"
-libsais-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/libsais-rs", rev = "727a9dd99beb4b2b044a4da6c4e79d6646165d1b" }
+libsais-rs = { version = "0.4.0", git = "https://github.com/henriksson-lab/libsais-rs", rev = "0dd924ee7287882ef190d3d185ecbb916d2510e1" }
 rayon = "1.10"
 
 [target.'cfg(not(any(windows, target_arch = "wasm32")))'.dependencies]
