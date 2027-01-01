@@ -60,8 +60,8 @@ python3 tools/benchmark_zenodo_20097931.py \
 | ONT 10k | 7.28 s | 8.11 s | 1.11x | 97.2 s | 96.0 s | 1.6 s | 1.5 s | 9,746,887 KB | 9,792,151 KB | 1.00x | 18 of 14k lines differ |
 
 Output is no longer expected to be byte-identical, because this translation
-fixes upstream bugs instead of replicating them (see `UPSTREAM_BUGS.md` and
-`DECISIONS.md`). For example, a trailing `N` run in the reference is stored as
+fixes upstream bugs instead of replicating them (see `UPSTREAM_BUGS.md`,
+`DEVIATIONS.md` and `DECISIONS.md`). For example, a trailing `N` run in the reference is stored as
 `N` in the `.l2b`, so that file differs from C's, and alignments over it can
 differ. The benchmark tool therefore exits with status 2.
 
