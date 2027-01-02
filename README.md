@@ -90,11 +90,11 @@ translation, on a different Linux machine. Timings were captured with
 20 mapping threads:
 
 ```sh
-TMPDIR=/big/temp/minibwa \
+TMPDIR=/path/to/tmp \
 python3 tools/benchmark_zenodo_20097931.py \
   --data-dir .tmp/zenodo-20097931 \
-  --out-dir /big/temp/minibwa/zenodo-20097931-bench-mimalloc-t20-v06-rerun-20260803 \
-  --index-root /big/temp/minibwa/zenodo-20097931-bench-mimalloc-t20-readme-20260603-v2 \
+  --out-dir /path/to/tmp/zenodo-20097931-bench-mimalloc-t20-v06-rerun-20260803 \
+  --index-root /path/to/tmp/zenodo-20097931-bench-mimalloc-t20-readme-20260603-v2 \
   --threads 20 \
   --allocator mimalloc \
   --datasets wgs hic hifi ont \
@@ -112,11 +112,11 @@ python3 tools/benchmark_zenodo_20097931.py \
 30 mapping threads:
 
 ```sh
-TMPDIR=/big/temp/minibwa \
+TMPDIR=/path/to/tmp \
 python3 tools/benchmark_zenodo_20097931.py \
   --data-dir .tmp/zenodo-20097931 \
-  --out-dir /big/temp/minibwa/zenodo-20097931-bench-mimalloc-t30-v06-rerun-20260803 \
-  --index-root /big/temp/minibwa/zenodo-20097931-bench-mimalloc-t30-readme-20260603-v2 \
+  --out-dir /path/to/tmp/zenodo-20097931-bench-mimalloc-t30-v06-rerun-20260803 \
+  --index-root /path/to/tmp/zenodo-20097931-bench-mimalloc-t30-readme-20260603-v2 \
   --threads 30 \
   --allocator mimalloc \
   --datasets wgs hic hifi ont \
@@ -144,14 +144,14 @@ and is disabled unless the `bin` feature is requested.
 
 ```toml
 [dependencies]
-minibwa-rs = "0.4"
+minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs" }
 ```
 
 To build or install the CLI binary with mimalloc, enable the `bin` feature:
 
 ```sh
 cargo build --release --features bin
-cargo install minibwa-rs --features bin
+cargo install --git https://github.com/henriksson-lab/minibwa-rs --features bin
 ```
 
 `bin` is a convenience feature that bundles `cli` and `mimalloc` (see below).
@@ -190,10 +190,9 @@ cargo test --features bin,validateinput
 
 ### SIMD and supported architectures
 
-The KSW2 alignment kernels use native SSE2/SSE4.1 paths on `x86_64`.
-Other architectures use portable paths, including the scalar SIMD emulation in
-`src/s2n_lite.rs`. The library builds for `aarch64-unknown-linux-gnu`.
-Runtime conformance with upstream C is verified on `x86_64`.
+The KSW2 alignment kernels use native SSE2/SSE4.1 paths on `x86_64` and NEON on
+arm64. Other architectures use the scalar SIMD emulation in `src/s2n_lite.rs`. The library builds for `aarch64-unknown-linux-gnu`.
+Output was compared with upstream C on `x86_64` and on arm64 (see the benchmarks above).
 
 For local development from this repository:
 
@@ -252,7 +251,7 @@ feature and pass an argv vector including the executable name:
 
 ```toml
 [dependencies]
-minibwa-rs = { version = "0.4", features = ["cli"] }
+minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs", features = ["cli"] }
 ```
 
 ```rust
